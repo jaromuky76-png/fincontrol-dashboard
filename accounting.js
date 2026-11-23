@@ -39,11 +39,11 @@
     };
 
     function getApiUrl() {
-        const saved = localStorage.getItem('FINCONTROL_API_URL');
-        if (saved && saved.trim()) return saved.trim().replace(/\/+$/, '');
         if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' || window.location.protocol === 'file:') {
             return 'http://127.0.0.1:8081';
         }
+        const saved = localStorage.getItem('FINCONTROL_API_URL');
+        if (saved && saved.trim()) return saved.trim().replace(/\/+$/, '');
         return (window.FINCONTROL_CLOUD_URL || 'https://fincontrol-api-654834985201.us-central1.run.app').replace(/\/+$/, '');
     }
 
@@ -97,6 +97,76 @@
             });
         }
 
+    function updateDropzoneUI() {
+        const selModo = document.getElementById('acc-select-modo');
+        const selUnidad = document.getElementById('acc-select-unidad');
+        if (!selModo || !selUnidad) return;
+
+        const modo = selModo.value;
+        const unidad = (selUnidad.value || 'CS').toUpperCase();
+
+        const panelOT = document.getElementById('panel-acc-ot');
+        const panelVentas = document.getElementById('drop-acc-ventas');
+        const titleOT = document.getElementById('title-acc-ot');
+        const titleVentas = document.getElementById('title-acc-ventas');
+        const infoOT = document.getElementById('info-acc-ot');
+        const infoVentas = document.getElementById('info-acc-ventas');
+
+        let otName = "Centro de Servicios";
+        if (unidad === 'MAESTROS') otName = "Maestros Taller";
+        else if (unidad === 'AMBOS') otName = "Consolidado (CS + Maestros)";
+
+        if (titleOT) {
+            titleOT.innerHTML = `<strong>1. Sábana de OTs - ${otName} (Interno)</strong>`;
+        }
+
+        if (modo === 'interno') {
+            if (panelOT) {
+                panelOT.style.opacity = '1';
+                panelOT.style.filter = 'none';
+                panelOT.style.border = '1px dashed var(--color-primary)';
+            }
+            if (panelVentas) {
+                panelVentas.style.opacity = '0.45';
+                panelVentas.style.border = '1px dashed var(--border-color)';
+                if (infoVentas && !window.ventasB64) {
+                    infoVentas.innerHTML = '<span style="color:var(--text-muted);">(No requerido en modo Solo Interno)</span>';
+                }
+            }
+        } else if (modo === 'externo') {
+            if (panelOT) {
+                panelOT.style.opacity = '0.45';
+                panelOT.style.border = '1px dashed var(--border-color)';
+                if (infoOT && !window.otB64) {
+                    infoOT.innerHTML = '<span style="color:var(--text-muted);">(No requerido en modo Solo Externo)</span>';
+                }
+            }
+            if (panelVentas) {
+                panelVentas.style.opacity = '1';
+                panelVentas.style.filter = 'none';
+                panelVentas.style.border = '1px dashed var(--color-primary)';
+                if (infoVentas && !window.ventasB64) {
+                    infoVentas.innerHTML = 'Ningún archivo seleccionado. Haz clic o arrastra el consolidado de ventas.';
+                }
+            }
+        } else {
+            if (panelOT) {
+                panelOT.style.opacity = '1';
+                panelOT.style.border = '1px dashed var(--color-primary)';
+            }
+            if (panelVentas) {
+                panelVentas.style.opacity = '1';
+                panelVentas.style.border = '1px dashed var(--color-primary)';
+            }
+        }
+    }
+        // Eventos para actualizar dropzones reactivamente
+        const selModo = document.getElementById('acc-select-modo');
+        if (selModo) selModo.addEventListener('change', updateDropzoneUI);
+        const selUnidad = document.getElementById('acc-select-unidad');
+        if (selUnidad) selUnidad.addEventListener('change', updateDropzoneUI);
+        updateDropzoneUI();
+
         const btnProcesar = document.getElementById('btn-procesar-archivos-acc');
         if (btnProcesar) {
             btnProcesar.addEventListener('click', async () => {
@@ -107,6 +177,19 @@
                 }
                 const anio = '2026';
                 const modo = document.getElementById('acc-select-modo').value;
+                const unidad = (document.getElementById('acc-select-unidad')?.value || 'CS').toUpperCase();
+
+                const isLocal = (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' || window.location.protocol === 'file:');
+                if (!isLocal) {
+                    if (modo === 'interno' && !window.otB64) {
+                        showToast(`Por favor arrastra o selecciona el archivo Excel de OTs de ${unidad === 'CS' ? 'Centro de Servicios' : 'Maestros'}.`, 'warning');
+                        return;
+                    }
+                    if (modo === 'externo' && !window.ventasB64) {
+                        showToast('Por favor arrastra o selecciona el consolidado de ventas.', 'warning');
+                        return;
+                    }
+                }
 
                 btnProcesar.disabled = true;
                 btnProcesar.style.opacity = '0.7';
@@ -119,7 +202,7 @@
                 if (progressContainer) progressContainer.classList.remove('hidden');
                 if (progressBarFill) progressBarFill.style.width = '25%';
                 if (progressPercent) progressPercent.textContent = '25%';
-                if (progressStatus) progressStatus.textContent = `Generando reportes para ${mes} ${anio}... (Esto puede tomar hasta 1 minuto)`;
+                if (progressStatus) progressStatus.textContent = `Generando reportes para ${mes} ${anio} (${unidad} - ${modo})...`;
 
                 try {
                     if (progressBarFill) progressBarFill.style.width = '60%';
@@ -130,13 +213,16 @@
                         mes: mes,
                         anio: anio,
                         modo: modo,
+                        unidad: unidad.toLowerCase(),
                         ventas_b64: window.ventasB64 || null,
                         ventas_filename: window.ventasFilename || null,
-                        ot_cs_b64: window.otB64 || null,
-                        ot_cs_filename: window.otFilename || null
+                        ot_cs_b64: (unidad === 'CS' || unidad === 'AMBOS') ? window.otB64 || null : null,
+                        ot_cs_filename: (unidad === 'CS' || unidad === 'AMBOS') ? window.otFilename || null : null,
+                        ot_m_b64: (unidad === 'MAESTROS' || unidad === 'AMBOS') ? (window.otMB64 || (unidad === 'MAESTROS' ? window.otB64 : null)) : null,
+                        ot_m_filename: (unidad === 'MAESTROS' || unidad === 'AMBOS') ? (window.otMFilename || (unidad === 'MAESTROS' ? window.otFilename : null)) : null
                     };
 
-                    console.log(`[FINCONTROL] Enviando peticion a ${apiUrl}/api/procesar`);
+                    console.log(`[FINCONTROL] Enviando peticion a ${apiUrl}/api/procesar:`, payload);
                     const response = await fetch(`${apiUrl}/api/procesar`, {
                         method: 'POST',
                         headers: {'Content-Type': 'application/json'},
@@ -148,7 +234,7 @@
                     if (data.status === 'success') {
                         if (progressBarFill) progressBarFill.style.width = '100%';
                         if (progressPercent) progressPercent.textContent = '100%';
-                        if (progressStatus) progressStatus.textContent = '¡Reportes generados con éxito! Datos cargados en Dashboard.';
+                        if (progressStatus) progressStatus.textContent = `¡Procesamiento completado para ${mes} (${unidad})!`;
                         if (typeof showToast === 'function') showToast('Procesamiento completado con éxito.', 'success');
                         
                         if (data.data) {
@@ -184,6 +270,16 @@
                         renderMiscelaneosGrid();
                         tryLoadData();
                         
+                        // Switch to relevant tab
+                        if (unidad === 'CS') {
+                            activeTab = (modo === 'externo') ? 'cs-ext' : 'cs-int';
+                        } else if (unidad === 'MAESTROS') {
+                            activeTab = (modo === 'externo') ? 'maestros-ext' : 'maestros-int';
+                        } else {
+                            activeTab = 'resumen';
+                        }
+                        switchTab(activeTab);
+
                         var btnPreviewLocal = document.getElementById('btn-previsualizar-reporte');
                         if (btnPreviewLocal) {
                             btnPreviewLocal.disabled = false;
@@ -210,7 +306,7 @@
                 } catch (e) {
                     if (progressContainer) progressContainer.classList.add('hidden');
                     if (progressBarFill) progressBarFill.style.width = '0%';
-                    if (typeof showToast === 'function') showToast('Error de conexión con el backend de Python (Asegúrate de ejecutar start_fincontrol.bat)', 'error');
+                    if (typeof showToast === 'function') showToast('Error de conexión con el backend de Python: ' + e.message, 'error');
                     if (progressStatus) progressStatus.textContent = 'Error de conexión. ' + e.message;
                     btnProcesar.disabled = false;
                     btnProcesar.style.opacity = '1';
@@ -270,21 +366,26 @@
         if (btnDownload) {
             btnDownload.addEventListener('click', () => {
                 if (btnDownload.disabled) return;
-                const mes = document.getElementById('acc-select-mes')?.value || 'SEPTIEMBRE';
+                const mes = document.getElementById('acc-select-mes')?.value || 'OCTUBRE';
                 const anio = '2026';
-                const defaultName = `REPORTE_COSTO_SERVICIOS_CS_${mes}_${anio}_FINAL_FINCONTROL.xlsx`;
+                const unidad = (document.getElementById('acc-select-unidad')?.value || 'CS').toUpperCase();
 
-                if (window.currentExcelCSB64) {
-                    if (typeof showToast === 'function') showToast('Descargando reporte oficial generado...', 'info');
-                    downloadBase64File(window.currentExcelCSB64, window.currentExcelCSFilename || defaultName);
-                    if (typeof showToast === 'function') showToast('Reporte Contable (.xlsx) descargado con éxito.', 'success');
+                if (unidad === 'MAESTROS') {
+                    const defaultName = `REPORTE_COSTO_SERVICIOS_MAESTROS_${mes}_${anio}_FINAL_FINCONTROL.xlsx`;
+                    if (window.currentExcelMB64) {
+                        downloadBase64File(window.currentExcelMB64, window.currentExcelMFilename || defaultName);
+                    } else {
+                        window.location.href = `FORMATO/MAESTROS/${defaultName}`;
+                    }
                 } else {
-                    if (typeof showToast === 'function') showToast('Descargando reporte contable...', 'info');
-                    setTimeout(() => {
+                    const defaultName = `REPORTE_COSTO_SERVICIOS_CS_${mes}_${anio}_FINAL_FINCONTROL.xlsx`;
+                    if (window.currentExcelCSB64) {
+                        downloadBase64File(window.currentExcelCSB64, window.currentExcelCSFilename || defaultName);
+                    } else {
                         window.location.href = `FORMATO/CS/${defaultName}`;
-                        if (typeof showToast === 'function') showToast('Reporte Contable (.xlsx) descargado', 'success');
-                    }, 500);
+                    }
                 }
+                if (typeof showToast === 'function') showToast('Reporte Contable (.xlsx) descargado con éxito.', 'success');
             });
         }
 

@@ -81,11 +81,12 @@ class FinControlAPIHandler(BaseHTTPRequestHandler):
                     os.environ['ONEDRIVE_DIR'] = os.path.join(base_dir, 'DATA_ONEDRIVE')
 
                 # 4. Ejecutar el script procesar_reportes_completo.py
+                unidad = data.get('unidad', 'ambos').lower()
                 script_path = os.path.join(base_dir, 'procesar_reportes_completo.py')
-                print(f"[*] Ejecutando: python {script_path} {mes} {anio} --modo {modo}")
+                print(f"[*] Ejecutando: python {script_path} {mes} {anio} --modo {modo} --unidad {unidad}")
                 
                 result = subprocess.run(
-                    [sys.executable, script_path, mes, anio, '--modo', modo],
+                    [sys.executable, script_path, mes, anio, '--modo', modo, '--unidad', unidad],
                     capture_output=True,
                     text=True,
                     cwd=base_dir

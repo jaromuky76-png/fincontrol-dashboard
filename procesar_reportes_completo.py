@@ -53,13 +53,23 @@ def safe_float(val, default=0.0):
         try: return float(s) if s else default
         except: return default
 
+def safe_load_workbook(file_path, data_only=True, read_only=True):
+    """Carga un libro Excel de forma segura evitando bloqueos de permisos en Windows si esta abierto en Excel."""
+    try:
+        return openpyxl.load_workbook(file_path, data_only=data_only, read_only=read_only)
+    except PermissionError:
+        tmp_dir = os.environ.get('TEMP', os.path.dirname(file_path))
+        tmp = os.path.join(tmp_dir, f"tmp_{int(datetime.now().timestamp())}_{os.path.basename(file_path)}")
+        shutil.copy2(file_path, tmp)
+        return openpyxl.load_workbook(tmp, data_only=data_only, read_only=read_only)
+
 def load_catalog(excel_path, cod_file=None):
     """Carga el catálogo de la hoja Matriz y lo complementa con un archivo de códigos externo si existe."""
     catalog = {}
     if not os.path.exists(excel_path): return catalog
     print(f"  Cargando catálogo desde: {os.path.basename(excel_path)}")
     try:
-        wb = openpyxl.load_workbook(excel_path, data_only=True, read_only=True)
+        wb = safe_load_workbook(excel_path, data_only=True, read_only=True)
         if "Matriz" in wb.sheetnames:
             for row in wb["Matriz"].iter_rows(min_row=2, values_only=True):
                 code = clean_code(row[0] if len(row) > 0 else "")
@@ -74,7 +84,7 @@ def load_catalog(excel_path, cod_file=None):
         # Complementar con catálogo externo
         if cod_file and os.path.exists(cod_file):
             print(f"  Complementando con catálogo externo: {os.path.basename(cod_file)}")
-            wb_c = openpyxl.load_workbook(cod_file, data_only=True, read_only=True)
+            wb_c = safe_load_workbook(cod_file, data_only=True, read_only=True)
             ws_c = wb_c.active
             for row in ws_c.iter_rows(min_row=2, values_only=True):
                 code = clean_code(row[0] if len(row) > 0 else "")
@@ -93,10 +103,10 @@ def load_catalog(excel_path, cod_file=None):
 def process_sales_externo(sales_file, catalog, is_maestros=True):
     """Filtra y extrae facturaciones externas desde el consolidado de ventas."""
     registros = []
-    if not os.path.exists(sales_file): return registros
+    if not sales_file or not os.path.exists(sales_file): return registros
     print(f"  Leyendo sábana de ventas: {os.path.basename(sales_file)}")
     try:
-        wb = openpyxl.load_workbook(sales_file, data_only=True, read_only=True)
+        wb = safe_load_workbook(sales_file, data_only=True, read_only=True)
         ws = wb.active
     except Exception as e:
         print(f"  [AVISO] Error leyendo ventas (¿Archivo abierto?): {e}")
@@ -136,11 +146,18 @@ def process_maestros_interno_ots(ot_file, catalog):
     print(f"  Leyendo OTs de MAESTROS: {os.path.basename(ot_file)}")
 
     try:
-        wb = openpyxl.load_workbook(ot_file, read_only=True, data_only=True)
+        wb = safe_load_workbook(ot_file, read_only=True, data_only=True)
         ws = wb["OT"] if "OT" in wb.sheetnames else wb.active
+        consecutive_empty = 0
         for row in ws.iter_rows(min_row=4, values_only=True):
             if len(row) > 2:
                 ot_s = clean_code(row[2])
+                if not ot_s:
+                    consecutive_empty += 1
+                    if consecutive_empty >= 50:
+                        break
+                    continue
+                consecutive_empty = 0
                 if ot_s:
                     chk = row[40] if len(row) > 40 else None
                     an_val = clean_str(row[39] if len(row) > 39 else "")
@@ -277,11 +294,18 @@ def process_cs_interno_ots(ot_file, catalog, month_upper, year, base_dir, month_
 
     # 1. Leer OTs del mes actual
     try:
-        wb = openpyxl.load_workbook(ot_file, data_only=True, read_only=True)
+        wb = safe_load_workbook(ot_file, data_only=True, read_only=True)
         ws = wb["OT"] if "OT" in wb.sheetnames else wb.active
+        consecutive_empty = 0
         for row in ws.iter_rows(min_row=4, values_only=True):
             ot_s = clean_code(row[1] if len(row) > 1 else "")
-            if ot_s: current_ots_set.add(ot_s)
+            if not ot_s:
+                consecutive_empty += 1
+                if consecutive_empty >= 50:
+                    break
+                continue
+            consecutive_empty = 0
+            current_ots_set.add(ot_s)
             reg = process_row(row, is_arrastrada=False, mes_origen=month_upper)
             if reg: registros.append(reg)
         wb.close()
@@ -299,9 +323,17 @@ def process_cs_interno_ots(ot_file, catalog, month_upper, year, base_dir, month_
         if not files: continue
         
         try:
-            wb_prev = openpyxl.load_workbook(files[0], data_only=True, read_only=True)
+            wb_prev = safe_load_workbook(files[0], data_only=True, read_only=True)
             ws_prev = wb_prev["OT"] if "OT" in wb_prev.sheetnames else wb_prev.active
+            consecutive_empty = 0
             for row in ws_prev.iter_rows(min_row=4, values_only=True):
+                ot_s = clean_code(row[1] if len(row) > 1 else "")
+                if not ot_s:
+                    consecutive_empty += 1
+                    if consecutive_empty >= 50:
+                        break
+                    continue
+                consecutive_empty = 0
                 reg = process_row(row, is_arrastrada=True, mes_origen=m)
                 if reg:
                     registros.append(reg)
@@ -367,58 +399,93 @@ def generar_excel_cs(month_upper, year, cs_int, cs_ext):
             print(f"  [!] Error al generar Excel CS (¿El archivo está abierto?): {e}")
 
 def main():
+    import glob
     parser = argparse.ArgumentParser()
     parser.add_argument("month", nargs="?", default="JULIO")
     parser.add_argument("year", nargs="?", default="2026")
     parser.add_argument("--modo", choices=["interno", "externo", "ambos"], default="ambos")
+    parser.add_argument("--unidad", choices=["cs", "maestros", "ambos"], default="ambos")
     args = parser.parse_args()
 
     month_upper = args.month.upper()
     year = args.year
     modo = args.modo
+    unidad = args.unidad.lower()
     month_title = MONTH_MAP.get(month_upper, month_upper.capitalize())
 
     print("=" * 72)
     print(f"  PROCESADOR MAESTRO Y ORQUESTADOR CONTABLE — {month_upper} {year}")
+    print(f"  Modo: {modo.upper()} | Unidad: {unidad.upper()}")
     print("=" * 72)
 
-    # 1. Cargar catálogos Matriz
+    # 1. Cargar catálogos Matriz según la unidad requerida
     template_m  = os.path.join(FORMATO_M_DIR, "REPORTE_COSTO_SERVICIOS_MAESTROS_JULIO_2026_FINAL.xlsx")
     template_cs = os.path.join(FORMATO_CS_DIR, "REPORTE_COSTO_SERVICIOS_CS_JULIO_2026_FINAL.xlsx")
     
     cod_m_file  = os.path.join(BASE_DIR, "COD MAESTROS", "COD MAESTROS.xlsx")
     cod_cs_file = os.path.join(BASE_DIR, "COD CENTRO DE SERVICIOS", "COD CS.xlsx")
     
-    catalog_m  = load_catalog(template_m, cod_m_file)
-    catalog_cs = load_catalog(template_cs, cod_cs_file)
+    catalog_m  = load_catalog(template_m, cod_m_file) if unidad in ["maestros", "ambos"] else {}
+    catalog_cs = load_catalog(template_cs, cod_cs_file) if unidad in ["cs", "ambos"] else {}
 
-    # 2. Localizar archivos fuente
-    sales_file = os.path.join(SALES_DIR, f"Consolidado de ventas {month_title} {year}.xlsx")
-    if not os.path.exists(sales_file):
-        sales_file = os.path.join(SALES_DIR, f"Consolidado de ventas {month_title}.xlsx")
+    # 2. Localizar archivos fuente con fallback flexible
+    sales_file = None
+    if modo in ["externo", "ambos"]:
+        sales_file = os.path.join(SALES_DIR, f"Consolidado de ventas {month_title} {year}.xlsx")
+        if not os.path.exists(sales_file):
+            sales_file = os.path.join(SALES_DIR, f"Consolidado de ventas {month_title}.xlsx")
+        if not os.path.exists(sales_file):
+            sf_candidates = [f for f in glob.glob(os.path.join(SALES_DIR, f"*{month_title}*.xlsx")) if not os.path.basename(f).startswith("~$")]
+            if sf_candidates:
+                sales_file = sf_candidates[0]
 
-    ot_m_file  = os.path.join(OT_MAESTROS_DIR, month_upper, f"ESTADO DE OT MAESTROS {month_upper}.xlsx")
-    ot_cs_file = os.path.join(OT_CS_DIR, month_upper, f"ESTADO DE OT {month_upper}.xlsx")
+    ot_m_file = None
+    if unidad in ["maestros", "ambos"] and modo in ["interno", "ambos"]:
+        ot_m_file = os.path.join(OT_MAESTROS_DIR, month_upper, f"ESTADO DE OT MAESTROS {month_upper}.xlsx")
+        if not os.path.exists(ot_m_file):
+            mf_candidates = [f for f in glob.glob(os.path.join(OT_MAESTROS_DIR, month_upper, "*.xlsx")) if not os.path.basename(f).startswith("~$")]
+            if mf_candidates:
+                ot_m_file = mf_candidates[0]
+
+    ot_cs_file = None
+    if unidad in ["cs", "ambos"] and modo in ["interno", "ambos"]:
+        ot_cs_file = os.path.join(OT_CS_DIR, month_upper, f"ESTADO DE OT {month_upper}.xlsx")
+        if not os.path.exists(ot_cs_file):
+            cs_candidates = [f for f in glob.glob(os.path.join(OT_CS_DIR, month_upper, "*.xlsx")) if not os.path.basename(f).startswith("~$")]
+            if cs_candidates:
+                ot_cs_file = cs_candidates[0]
 
     m_int_regs = []
-    if modo in ["interno", "ambos"]:
+    if unidad in ["maestros", "ambos"] and modo in ["interno", "ambos"]:
         print(f"\n[1/4] Procesando MAESTROS Interno...")
-        m_int_regs = process_maestros_interno_ots(ot_m_file, catalog_m)
+        if ot_m_file and os.path.exists(ot_m_file):
+            m_int_regs = process_maestros_interno_ots(ot_m_file, catalog_m)
+        else:
+            print(f"  [AVISO] Archivo de MAESTROS Interno no encontrado en {ot_m_file}")
 
     m_ext_regs = []
-    if modo in ["externo", "ambos"]:
+    if unidad in ["maestros", "ambos"] and modo in ["externo", "ambos"]:
         print(f"\n[2/4] Procesando MAESTROS Externo (Ventas)...")
-        m_ext_regs = process_sales_externo(sales_file, catalog_m, is_maestros=True)
+        if sales_file and os.path.exists(sales_file):
+            m_ext_regs = process_sales_externo(sales_file, catalog_m, is_maestros=True)
+        else:
+            print(f"  [AVISO] Archivo de Ventas no encontrado.")
 
     cs_int_regs = []
-    if modo in ["interno", "ambos"]:
+    if unidad in ["cs", "ambos"] and modo in ["interno", "ambos"]:
         print(f"\n[3/4] Procesando CS Interno...")
-        cs_int_regs = process_cs_interno_ots(ot_cs_file, catalog_cs, month_upper, year, OT_CS_DIR, MONTH_MAP)
+        if ot_cs_file and os.path.exists(ot_cs_file):
+            cs_int_regs = process_cs_interno_ots(ot_cs_file, catalog_cs, month_upper, year, OT_CS_DIR, MONTH_MAP)
+        else:
+            print(f"  [AVISO] Archivo de CS Interno no encontrado en {ot_cs_file}")
 
     cs_ext_regs = []
-    if modo in ["externo", "ambos"]:
+    if unidad in ["cs", "ambos"] and modo in ["externo", "ambos"]:
         print(f"\n[4/4] Procesando CS Externo (Ventas)...")
-        cs_ext_regs = process_sales_externo(sales_file, catalog_cs, is_maestros=False)
+        if sales_file and os.path.exists(sales_file):
+            cs_ext_regs = process_sales_externo(sales_file, catalog_cs, is_maestros=False)
+        else:
+            print(f"  [AVISO] Archivo de Ventas no encontrado.")
 
     # Totales y Estructuras
     def build_summary(regs):
@@ -444,20 +511,40 @@ def main():
     cs_int_data = build_summary(cs_int_regs)
     cs_ext_data = build_summary(cs_ext_regs)
 
-    # Generar reportes Excel finales
-    generar_excel_maestros(month_upper, year, m_int_data, m_ext_data)
-    generar_excel_cs(month_upper, year, cs_int_data, cs_ext_data)
+    # Cargar datos previos si existen para preservar la unidad que no se este recalculando
+    prev_payload = {}
+    if os.path.exists(OUTPUT_JS):
+        try:
+            with open(OUTPUT_JS, "r", encoding="utf-8") as pf:
+                old_js = pf.read().replace('// datos_reporte_contable.js', '').replace('window.REPORTE_CONTABLE_DATA = ', '').strip()
+                if old_js.endswith(';'): old_js = old_js[:-1]
+                prev_payload = json.loads(old_js)
+        except Exception:
+            prev_payload = {}
+
+    final_m_int = m_int_data if (unidad in ["maestros", "ambos"] and modo in ["interno", "ambos"]) else (prev_payload.get("maestrosInterno", m_int_data) if unidad == "cs" else m_int_data)
+    final_m_ext = m_ext_data if (unidad in ["maestros", "ambos"] and modo in ["externo", "ambos"]) else (prev_payload.get("maestrosExterno", m_ext_data) if unidad == "cs" else m_ext_data)
+    final_cs_int = cs_int_data if (unidad in ["cs", "ambos"] and modo in ["interno", "ambos"]) else (prev_payload.get("csInterno", cs_int_data) if unidad == "maestros" else cs_int_data)
+    final_cs_ext = cs_ext_data if (unidad in ["cs", "ambos"] and modo in ["externo", "ambos"]) else (prev_payload.get("csExterno", cs_ext_data) if unidad == "maestros" else cs_ext_data)
+
+    # Generar reportes Excel finales según la unidad seleccionada
+    if unidad in ["maestros", "ambos"] and (m_int_regs or m_ext_regs or modo == "ambos"):
+        generar_excel_maestros(month_upper, year, final_m_int, final_m_ext)
+    if unidad in ["cs", "ambos"] and (cs_int_regs or cs_ext_regs or modo == "ambos"):
+        generar_excel_cs(month_upper, year, final_cs_int, final_cs_ext)
 
     # Exportar JS para Fincontrol
     payload = {
         "mes": month_upper,
         "mesNum": list(MONTH_MAP.keys()).index(month_upper) + 1 if month_upper in MONTH_MAP else 7,
         "anio": int(year),
+        "unidad": unidad,
+        "modo": modo,
         "generadoEn": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "maestrosInterno": m_int_data,
-        "maestrosExterno": m_ext_data,
-        "csInterno": cs_int_data,
-        "csExterno": cs_ext_data,
+        "maestrosInterno": final_m_int,
+        "maestrosExterno": final_m_ext,
+        "csInterno": final_cs_int,
+        "csExterno": final_cs_ext,
     }
 
     js_content = f"// datos_reporte_contable.js\nwindow.REPORTE_CONTABLE_DATA = {json.dumps(payload, ensure_ascii=False, indent=2)};\n"
@@ -466,10 +553,12 @@ def main():
 
     print("\n" + "=" * 72)
     print(f"  [OK] PROCESO DE {month_upper} {year} COMPLETADO EXITOSAMENTE!")
-    print(f"    - MAESTROS Interno: {len(m_int_regs)} OTs       | USD {m_int_data['totalUSD']:,.2f}")
-    print(f"    - MAESTROS Externo: {len(m_ext_regs)} facturas  | USD {m_ext_data['totalUSD']:,.2f}")
-    print(f"    - CS Interno:       {len(cs_int_regs)} OTs       | USD {cs_int_data['totalUSD']:,.2f}")
-    print(f"    - CS Externo:       {len(cs_ext_regs)} facturas  | USD {cs_ext_data['totalUSD']:,.2f}")
+    if unidad in ["maestros", "ambos"]:
+        print(f"    - MAESTROS Interno: {len(final_m_int.get('registros', []))} OTs       | USD {final_m_int.get('totalUSD', 0):,.2f}")
+        print(f"    - MAESTROS Externo: {len(final_m_ext.get('registros', []))} facturas  | USD {final_m_ext.get('totalUSD', 0):,.2f}")
+    if unidad in ["cs", "ambos"]:
+        print(f"    - CS Interno:       {len(final_cs_int.get('registros', []))} OTs       | USD {final_cs_int.get('totalUSD', 0):,.2f}")
+        print(f"    - CS Externo:       {len(final_cs_ext.get('registros', []))} facturas  | USD {final_cs_ext.get('totalUSD', 0):,.2f}")
     print("=" * 72 + "\n")
 
 if __name__ == "__main__":
