@@ -316,28 +316,59 @@ function initFileListeners() {
     }
 }
 
-function handlePdfSelection(file) {
+function isBacPdfText(text) {
+    if (!text) return false;
+    return /credomatic|puntos\s+bac|www\.baccredomatic\.com|red\s+bac/i.test(text) ||
+           (/n[úu]mero\s+referencia/i.test(text) && /concepto/i.test(text) && /\b(?:ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)\/\d{1,2}\b/i.test(text));
+}
+
+async function handlePdfSelection(file) {
     if (!file) return;
     const fileName = (file.name || '').toLowerCase();
     const isPdf = file.type === 'application/pdf' || fileName.endsWith('.pdf');
     const isHtml = file.type === 'text/html' || fileName.endsWith('.html') || fileName.endsWith('.htm');
 
     if (!isPdf && !isHtml) {
-        window.showToast('Por favor selecciona un archivo PDF (Banpro) o HTML (BAC) válido', 'error');
+        window.showToast('Por favor selecciona un archivo PDF (Banpro/BAC) o HTML (BAC) válido', 'error');
         return;
     }
     ReconState.pdfFile = file;
     ReconState.statementFile = file;
-    ReconState.statementType = isHtml ? 'html' : 'pdf';
 
-    const typeBadge = isHtml ? 'HTML BAC' : 'PDF Banpro';
-    reconElements.pdfFileInfo.textContent = `${file.name} [${typeBadge}] (${formatBytes(file.size)})`;
+    if (isHtml) {
+        ReconState.statementType = 'html';
+        reconElements.pdfFileInfo.textContent = `${file.name} [HTML BAC] (${formatBytes(file.size)})`;
+        reconElements.pdfFileInfo.style.color = 'var(--color-success)';
+        window.showToast('Estado de cuenta HTML BAC cargado', 'success');
+        checkProcessButton();
+        return;
+    }
+
+    const looksLikeBacByName = /credomatic|\bbac\b/i.test(fileName);
+    ReconState.statementType = looksLikeBacByName ? 'pdf_bac' : 'pdf';
+    let initialBadge = looksLikeBacByName ? 'PDF BAC Credomatic' : 'PDF';
+    reconElements.pdfFileInfo.textContent = `${file.name} [${initialBadge}] (${formatBytes(file.size)})`;
     reconElements.pdfFileInfo.style.color = 'var(--color-success)';
-    window.showToast(`Estado de cuenta ${typeBadge} cargado`, 'success');
     checkProcessButton();
+
+    try {
+        const pdfData = await readFileAsArrayBuffer(file);
+        if (ReconState.pdfFile !== file) return;
+        const pdf = await pdfjsLib.getDocument({ data: pdfData }).promise;
+        if (ReconState.pdfFile !== file) return;
+        const page1Text = await extractPdfPageText(pdf, 1);
+        const isBac = isBacPdfText(page1Text);
+        ReconState.statementType = isBac ? 'pdf_bac' : 'pdf';
+        const detectedBadge = isBac ? 'PDF BAC Credomatic' : 'PDF Banpro';
+        reconElements.pdfFileInfo.textContent = `${file.name} [${detectedBadge}] (${formatBytes(file.size)})`;
+        window.showToast(`Estado de cuenta ${detectedBadge} cargado`, 'success');
+    } catch (err) {
+        console.warn('No se pudo pre-inspeccionar el PDF al seleccionar:', err);
+        window.showToast(`Estado de cuenta ${initialBadge} cargado`, 'success');
+    }
 }
 
-function handleSupportFilesSelection(fileList) {
+async function handleSupportFilesSelection(fileList) {
     if (!fileList || fileList.length === 0) return;
     
     const filesArray = Array.from(fileList);
@@ -364,6 +395,38 @@ function handleSupportFilesSelection(fileList) {
     
     window.showToast(`${totalCount} archivo(s) de soporte cargado(s)`, 'success');
     checkProcessButton();
+
+    // Validate ZIP archives immediately so empty folders/ZIPs alert the user upfront
+    if (totalCount === 1 && (filesArray[0].name.toLowerCase().endsWith('.zip') || (filesArray[0].type || '').includes('zip'))) {
+        const zipFile = filesArray[0];
+        try {
+            const zip = await JSZip.loadAsync(zipFile);
+            if (ReconState.supportFiles !== filesArray) return;
+            let validEntries = 0;
+            zip.forEach((relativePath, zipEntry) => {
+                const isHidden = zipEntry.name.startsWith('.') ||
+                                 zipEntry.name.includes('/.') ||
+                                 zipEntry.name.includes('__MACOSX') ||
+                                 zipEntry.name.toLowerCase().includes('thumbs.db');
+                if (!zipEntry.dir && !isHidden && /\.(png|jpe?g|webp|pdf)$/i.test(zipEntry.name)) {
+                    validEntries++;
+                }
+            });
+            if (validEntries === 0) {
+                reconElements.zipFileInfo.textContent = `${zipFile.name} (${formatBytes(zipFile.size)}) — ⚠ ZIP vacío (sin imágenes ni PDFs)`;
+                reconElements.zipFileInfo.style.color = 'var(--color-danger)';
+                window.showToast(`El archivo "${zipFile.name}" no contiene facturas en PDF ni imágenes.`, 'warning');
+            } else {
+                reconElements.zipFileInfo.textContent = `${zipFile.name} (${formatBytes(zipFile.size)} · ${validEntries} documento(s))`;
+                reconElements.zipFileInfo.style.color = 'var(--color-success)';
+            }
+        } catch (zipErr) {
+            if (ReconState.supportFiles === filesArray) {
+                reconElements.zipFileInfo.textContent = `${zipFile.name} (${formatBytes(zipFile.size)}) — ⚠ Error leyendo ZIP`;
+                reconElements.zipFileInfo.style.color = 'var(--color-danger)';
+            }
+        }
+    }
 
     // Re-hydration logic for historical loads (if a ZIP file is present)
     const zipFile = ReconState.supportFiles.find(f => f.name.endsWith('.zip') || f.type.includes('zip'));
@@ -453,12 +516,14 @@ async function processFiles() {
     try {
         // Reset UI State
         reconElements.panelProgress.classList.remove('hidden');
+        reconElements.progressFill.style.backgroundColor = '';
+        reconElements.progressStatus.style.color = '';
         reconElements.statsSection.classList.add('hidden');
         reconElements.resultsSection.classList.add('hidden');
         reconElements.successBanner.classList.add('hidden');
         reconElements.logsContainer.innerHTML = '';
         
-        updateProgress(5, 'Leyendo estado de cuenta PDF...');
+        updateProgress(5, 'Leyendo estado de cuenta...');
         addLog('Iniciando procesamiento...', 'info');
         
         // Revoke old object URLs to avoid memory leaks
@@ -470,7 +535,7 @@ async function processFiles() {
         ReconState.invoices = [];
         ReconState.transactions = [];
 
-        // 1. READ BANK STATEMENT (PDF BANPRO OR HTML BAC)
+        // 1. READ BANK STATEMENT (PDF BANPRO/BAC OR HTML BAC)
         const fileName = (ReconState.pdfFile && ReconState.pdfFile.name) ? ReconState.pdfFile.name.toLowerCase() : '';
         const isHtml = ReconState.statementType === 'html' || fileName.endsWith('.html') || fileName.endsWith('.htm') || (ReconState.pdfFile && ReconState.pdfFile.type.includes('html'));
 
@@ -481,10 +546,12 @@ async function processFiles() {
             await parseBacHtmlStatement(htmlText);
             addLog(`Se detectaron ${ReconState.transactions.length} transacciones en el estado de cuenta HTML de BAC.`, 'success');
         } else {
-            addLog('Leyendo archivo PDF y extrayendo transacciones con monedas...', 'info');
+            updateProgress(8, 'Leyendo estado de cuenta PDF...');
+            addLog('Leyendo archivo PDF y detectando banco emisor y monedas...', 'info');
             const pdfData = await readFileAsArrayBuffer(ReconState.pdfFile);
-            await parseTransactionsWithCoordinates(pdfData);
-            addLog(`Se detectaron ${ReconState.transactions.length} transacciones en el PDF de Banpro.`, 'success');
+            await parsePdfStatement(pdfData);
+            const bankLabel = ReconState.statementBank === 'BAC' ? 'BAC Credomatic' : 'Banpro';
+            addLog(`Se detectaron ${ReconState.transactions.length} transacciones en el PDF de ${bankLabel}.`, 'success');
         }
 
         if (ReconState.transactions.length === 0) {
@@ -734,7 +801,8 @@ async function processFiles() {
     } catch (error) {
         console.error(error);
         addLog(`Fallo en el proceso: ${error.message}`, 'error');
-        updateProgress(0, 'Error en el procesamiento');
+        updateProgress(0, `Error: ${error.message}`);
+        reconElements.progressStatus.style.color = 'var(--color-danger)';
         reconElements.progressFill.style.backgroundColor = 'var(--color-danger)';
         window.showToast(`Error al procesar: ${error.message}`, 'error');
     }
@@ -1062,16 +1130,141 @@ async function extractPdfText(pdfData) {
     return fullText;
 }
 
-// --- TEXT PARSERS (BANPRO STATEMENT) ---
+// --- BANK STATEMENT PARSERS (BANPRO PDF & BAC PDF/HTML) ---
+
+const BAC_MONTH_MAP = {
+    'ENE': 1, 'FEB': 2, 'MAR': 3, 'ABR': 4, 'MAY': 5, 'JUN': 6,
+    'JUL': 7, 'AGO': 8, 'SEP': 9, 'SET': 9, 'OCT': 10, 'NOV': 11, 'DIC': 12
+};
+
+function syncStatementBankAndCard(bank, cardDigits) {
+    ReconState.statementBank = bank;
+    ReconState.statementCardDigits = cardDigits;
+
+    if (window.AppState && window.AppState.settings) {
+        window.AppState.settings.bank = bank;
+        window.AppState.settings.reconCard = cardDigits;
+        if (typeof window.saveSettingsToStorage === 'function') {
+            window.saveSettingsToStorage();
+        }
+        if (typeof window.refreshReconCardSelector === 'function') {
+            window.refreshReconCardSelector();
+        }
+        if (typeof window.updateReconCardUI === 'function') {
+            window.updateReconCardUI();
+        }
+    }
+}
+
+function parseBacMetadata(bodyText, htmlText = '') {
+    let cardAccount = '3939';
+    let statementYear = new Date().getFullYear();
+    let statementMonth = new Date().getMonth() + 1;
+    let clientName = 'SILVA INTERNACIONAL SA';
+
+    const cutOffMatch = bodyText.match(/Fecha de Corte[\s\S]*?(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/i) ||
+                         (htmlText && htmlText.match(/Fecha de Corte[\s\S]*?<td[^>]*>(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/i));
+    if (cutOffMatch) {
+        const day = parseInt(cutOffMatch[1], 10);
+        const month = parseInt(cutOffMatch[2], 10);
+        let year = parseInt(cutOffMatch[3], 10);
+        if (year < 100) year += 2000;
+        statementYear = year;
+        statementMonth = month;
+        console.log(`[BAC Parser] Fecha de Corte detectada: ${day}/${month}/${year}`);
+    }
+
+    const accountMatch = bodyText.match(/N[úu]mero de Cuenta[\s\S]*?(?:X+|\*+)?(\d{4})/i) ||
+                          (htmlText && htmlText.match(/N[úu]mero de Cuenta[\s\S]*?<td[^>]*>([^<]+)/i));
+    if (accountMatch) {
+        const accDigits = (accountMatch[1] || '').match(/(\d{4})/);
+        if (accDigits) cardAccount = accDigits[1];
+    }
+
+    if (htmlText) {
+        const clientMatch = htmlText.match(/Cliente[\s\S]*?<td[^>]*>([^<]+)/i);
+        if (clientMatch) clientName = clientMatch[1].replace(/<[^>]+>/g, '').trim();
+    } else {
+        const clientTextMatch = bodyText.match(/Cliente\s+([A-Z0-9\s\.&\-]{3,60}?)(?:\r?\n|Fecha de Corte|$)/i);
+        if (clientTextMatch) clientName = clientTextMatch[1].trim();
+    }
+
+    if (reconElements.selectSaveMonth) {
+        reconElements.selectSaveMonth.value = String(statementMonth);
+    }
+    if (reconElements.inputSaveYear) {
+        reconElements.inputSaveYear.value = String(statementYear);
+    }
+
+    return { cardAccount, statementYear, statementMonth, clientName };
+}
+
+function parseBacDateToken(token, statementMonth, statementYear) {
+    if (!token) return null;
+    const cleanToken = token.trim();
+    const dateMatch = cleanToken.match(/^([A-Za-z]{3})[\/\-](\d{1,2})$/i) ||
+                      cleanToken.match(/^(\d{1,2})[\/\-]([A-Za-z]{3})$/i);
+    if (!dateMatch) return null;
+
+    let mStr, dStr;
+    if (isNaN(parseInt(dateMatch[1], 10))) {
+        mStr = dateMatch[1].toUpperCase();
+        dStr = dateMatch[2];
+    } else {
+        dStr = dateMatch[1];
+        mStr = dateMatch[2].toUpperCase();
+    }
+
+    const monthNum = BAC_MONTH_MAP[mStr];
+    if (!monthNum) return null;
+
+    const dayNum = parseInt(dStr, 10);
+    if (isNaN(dayNum) || dayNum < 1 || dayNum > 31) return null;
+
+    // Handle year rollover (e.g. December purchases appearing in January statement)
+    const txYear = (statementMonth <= 2 && monthNum >= 11) ? statementYear - 1 : statementYear;
+    const dateObj = new Date(txYear, monthNum - 1, dayNum);
+    const formattedDateStr = `${String(dayNum).padStart(2, '0')}/${String(monthNum).padStart(2, '0')}/${txYear}`;
+    return { dateObj, formattedDateStr };
+}
+
+function resolveBacSpendingCard(transactions, fallbackCard) {
+    const chargeCards = [...new Set(transactions.filter(t => t.type === 'charge' && t.cardDigits).map(t => t.cardDigits))];
+    if (chargeCards.length > 0) return chargeCards[0];
+    if (transactions.some(t => t.cardDigits === '3490')) return '3490';
+    if (transactions.some(t => t.cardDigits === '7526')) return '7526';
+    return fallbackCard;
+}
+
+async function parsePdfStatement(pdfData) {
+    const loadingTask = pdfjsLib.getDocument({ data: pdfData });
+    const pdf = await loadingTask.promise;
+
+    let sampleText = '';
+    const samplePages = Math.min(pdf.numPages, 2);
+    for (let p = 1; p <= samplePages; p++) {
+        sampleText += await extractPdfPageText(pdf, p) + '\n';
+    }
+
+    if (isBacPdfText(sampleText)) {
+        await parseBacPdfStatement(pdf);
+    } else {
+        await parseBanproPdfStatement(pdf);
+    }
+}
 
 async function parseTransactionsWithCoordinates(pdfData) {
-    const loadingTask = pdfjsLib.getDocument({data: pdfData});
-    const pdf = await loadingTask.promise;
+    await parsePdfStatement(pdfData);
+}
+
+async function parseBanproPdfStatement(pdf) {
     let idCounter = 1;
     
     // Explicitly track active bank and card for reconciliation
-    ReconState.statementBank = 'BANPRO';
-    ReconState.statementCardDigits = (window.AppState && window.AppState.settings) ? window.AppState.settings.reconCard : '9155';
+    const prevBank = (window.AppState && window.AppState.settings) ? window.AppState.settings.bank : 'BANPRO';
+    let detectedCardDigits = (prevBank === 'BANPRO' && window.AppState && window.AppState.settings && window.AppState.settings.reconCard)
+        ? window.AppState.settings.reconCard
+        : '9155';
 
     // Default fiscal year from statement text if detected
     let statementYear = new Date().getFullYear();
@@ -1083,7 +1276,7 @@ async function parseTransactionsWithCoordinates(pdfData) {
         
         if (items.length === 0) continue;
         
-        // Scan page elements for year and column X centers
+        // Scan page elements for year, card digits, and column X centers
         let xCordobas = null;
         let xDolares = null;
         
@@ -1098,6 +1291,10 @@ async function parseTransactionsWithCoordinates(pdfData) {
             const yearMatch = text.match(/\b(202\d)\b/);
             if (yearMatch) {
                 statementYear = parseInt(yearMatch[1], 10);
+            }
+            const cardMatch = item.str.match(/(?:XXXX|X+|\*{4})[\-\s]*(?:XXXX|\*{4})[\-\s]*(?:XXXX|\*{4})[\-\s]*(\d{4})/i);
+            if (cardMatch) {
+                detectedCardDigits = cardMatch[1];
             }
         });
         
@@ -1234,73 +1431,280 @@ async function parseTransactionsWithCoordinates(pdfData) {
             }
         });
     }
+
+    syncStatementBankAndCard('BANPRO', detectedCardDigits);
 }
 
-// --- HTML STATEMENT PARSER (BAC CREMATIC) ---
+// --- PDF STATEMENT PARSER (BAC CREDOMATIC) ---
+
+async function parseBacPdfStatement(pdf) {
+    let idCounter = ReconState.transactions.length + 1;
+    const page1Text = await extractPdfPageText(pdf, 1);
+    const meta = parseBacMetadata(page1Text);
+
+    syncStatementBankAndCard('BAC', meta.cardAccount);
+
+    let currentSubCard = meta.cardAccount;
+    let currentHolder = meta.clientName;
+
+    for (let p = 1; p <= pdf.numPages; p++) {
+        const page = await pdf.getPage(p);
+        const textContent = await page.getTextContent();
+        const items = (textContent.items || [])
+            .map(it => ({
+                str: (it.str || '').replace(/\u00a0/g, ' ').trim(),
+                x: it.transform[4],
+                y: it.transform[5]
+            }))
+            .filter(it => it.str.length > 0);
+
+        if (items.length === 0) continue;
+
+        // Locate table header column positions on this page
+        let headerY = null;
+        let xFecha = 158;
+        let xConcepto = 260;
+        let xCordobas = 420;
+        let xDolares = 530;
+
+        items.forEach(it => {
+            const low = it.str.toLowerCase();
+            if (/^n[úu]mero\s+referencia$/i.test(it.str) || low === 'concepto' || low === 'fecha') {
+                // Confirm row contains "Concepto" to distinguish table header from summary block
+                const sameRowItems = items.filter(other => Math.abs(other.y - it.y) <= 4);
+                const hasConcepto = sameRowItems.some(r => r.str.toLowerCase() === 'concepto');
+                const hasFecha = sameRowItems.some(r => r.str.toLowerCase() === 'fecha');
+                if (hasConcepto && hasFecha) {
+                    headerY = it.y;
+                    sameRowItems.forEach(h => {
+                        const hl = h.str.toLowerCase();
+                        if (hl === 'fecha') xFecha = h.x;
+                        else if (hl === 'concepto') xConcepto = h.x;
+                        else if (hl.includes('córdobas') || hl.includes('cordobas')) xCordobas = h.x;
+                        else if (hl.includes('dólares') || hl.includes('dolares')) xDolares = h.x;
+                    });
+                }
+            }
+        });
+
+        // Page 2 is normally legal terms only unless it contains date tokens (MES/DD)
+        const colFechaMin = xFecha - 18;
+        const colConceptoMin = Math.min(xConcepto - 40, xFecha + 55);
+        const colAmountMin = xCordobas - 38;
+        const currencySplitX = (xCordobas + xDolares) / 2;
+
+        // Determine stopY where summary/footer begins below table header
+        let stopY = -Infinity;
+        items.forEach(it => {
+            if (headerY !== null && it.y >= headerY) return;
+            if (/^(?:saldo\s+al\s+corte|intereses\s+corrientes|informacion\s+de\s+su\s+cuenta|sobre\s+su\s+estado\s+de\s+cuenta)/i.test(it.str)) {
+                if (it.y > stopY) stopY = it.y;
+            }
+        });
+
+        const tableItems = items.filter(it => {
+            if (headerY !== null && it.y >= headerY - 4) return false;
+            if (stopY > -Infinity && it.y <= stopY + 2) return false;
+            return true;
+        });
+
+        // 1. Identify transaction anchors via Date column tokens (e.g., "NOV/03", "SEP/21")
+        const txAnchors = [];
+        tableItems.forEach(it => {
+            if (it.x >= colFechaMin && it.x < colConceptoMin) {
+                const parsedDate = parseBacDateToken(it.str, meta.statementMonth, meta.statementYear);
+                if (parsedDate) {
+                    txAnchors.push({ y: it.y, dateToken: it.str, ...parsedDate });
+                }
+            }
+        });
+
+        if (txAnchors.length === 0) continue;
+
+        // Sort top-to-bottom (higher Y is higher up on the PDF page)
+        txAnchors.sort((a, b) => b.y - a.y);
+
+        // 2. Identify sub-card markers ("****-****-****-3490") and standalone cardholder headers ("MAESTROS")
+        const markers = [];
+        const conceptItems = tableItems.filter(it => it.x >= colConceptoMin && it.x < colAmountMin);
+
+        // Group conceptItems into visual lines (<= 2.5pt) for marker checks
+        const markerLines = [];
+        conceptItems.forEach(it => {
+            let line = markerLines.find(l => Math.abs(l.y - it.y) <= 2.5);
+            if (!line) {
+                line = { y: it.y, items: [] };
+                markerLines.push(line);
+            }
+            line.items.push(it);
+        });
+        markerLines.forEach(line => {
+            line.items.sort((a, b) => a.x - b.x);
+            line.text = line.items.map(i => i.str).join(' ').trim();
+
+            const cardMatch = line.text.match(/\*{4}-\*{4}-\*{4}-(\d{4})/);
+            if (cardMatch) {
+                markers.push({ type: 'card', y: line.y, value: cardMatch[1] });
+                return;
+            }
+
+            const nearestTxDist = Math.min(...txAnchors.map(a => Math.abs(a.y - line.y)));
+            const hasRefOrAmountSameY = tableItems.some(it =>
+                (it.x < colConceptoMin || it.x >= colAmountMin) && Math.abs(it.y - line.y) <= 3.5
+            );
+            const upperText = line.text.toUpperCase();
+            if (!hasRefOrAmountSameY &&
+                nearestTxDist > 8.5 &&
+                line.text.length > 3 &&
+                !upperText.includes('SALDO') &&
+                !upperText.includes('PUNTOS') &&
+                !upperText.includes('DISPONIBLE')) {
+                markers.push({ type: 'holder', y: line.y, value: line.text });
+            }
+        });
+        markers.sort((a, b) => b.y - a.y);
+
+        // 3. Assign each Concepto item to its nearest transaction anchor (captures wrapped 2-line concepts)
+        const conceptBuckets = txAnchors.map(() => []);
+        conceptItems.forEach(it => {
+            const upper = it.str.toUpperCase();
+            if (/\*{4}-\*{4}-\*{4}-\d{4}/.test(it.str)) return;
+            if (upper.includes('SALDO ANTERIOR') || upper.includes('PUNTOS BAC') || upper.startsWith('DISPONIBLE')) return;
+
+            let bestIdx = -1;
+            let bestDist = Infinity;
+            txAnchors.forEach((anchor, idx) => {
+                const dist = Math.abs(anchor.y - it.y);
+                if (dist <= 8.5 && dist < bestDist) {
+                    // Ensure no card-header marker sits between this concept line and the anchor
+                    const hasBarrier = markers.some(m =>
+                        m.type === 'card' &&
+                        ((m.y > anchor.y && m.y < it.y) || (m.y < anchor.y && m.y > it.y))
+                    );
+                    if (!hasBarrier) {
+                        bestDist = dist;
+                        bestIdx = idx;
+                    }
+                }
+            });
+
+            if (bestIdx >= 0) {
+                conceptBuckets[bestIdx].push(it);
+            }
+        });
+
+        // 4. Assemble complete transaction objects
+        txAnchors.forEach((anchor, idx) => {
+            // Update active card/holder from any marker strictly above this anchor
+            markers.forEach(m => {
+                if (m.y > anchor.y + 4) {
+                    if (m.type === 'card') currentSubCard = m.value;
+                    else if (m.type === 'holder') currentHolder = m.value;
+                }
+            });
+
+            // Reference items to the left of Fecha on same baseline
+            const refItems = tableItems
+                .filter(it => it.x < colFechaMin && Math.abs(it.y - anchor.y) <= 3.5)
+                .sort((a, b) => a.x - b.x);
+            const refStr = refItems.map(i => i.str).join(' ').replace(/\s+/g, ' ').trim();
+
+            // Concept items sorted top-to-bottom, left-to-right
+            const descItems = conceptBuckets[idx].sort((a, b) => {
+                if (Math.abs(b.y - a.y) > 2) return b.y - a.y;
+                return a.x - b.x;
+            });
+            const descStr = descItems.map(i => i.str).join(' ').replace(/\s+/g, ' ').trim();
+
+            // Amount items to the right of Concepto on same baseline
+            const amtItems = tableItems
+                .filter(it => it.x >= colAmountMin && Math.abs(it.y - anchor.y) <= 3.5)
+                .sort((a, b) => a.x - b.x);
+
+            if (amtItems.length === 0) return;
+
+            const amtRaw = amtItems.map(i => i.str).join(' ').trim();
+            const firstAmtX = amtItems[0].x;
+            const currency = (firstAmtX >= currencySplitX || (amtRaw.includes('$') && !amtRaw.toUpperCase().includes('C$')))
+                ? 'USD'
+                : 'NIO';
+
+            const tx = buildBacTransaction({
+                idNum: idCounter,
+                parsedDate: anchor,
+                reference: refStr,
+                description: descStr || refStr || 'MOVIMIENTO BAC',
+                rawAmount: amtRaw,
+                currency: currency,
+                cardDigits: currentSubCard || meta.cardAccount,
+                holderName: currentHolder
+            });
+            if (tx) {
+                idCounter++;
+                ReconState.transactions.push(tx);
+            }
+        });
+    }
+
+    const activeSpendingCard = resolveBacSpendingCard(ReconState.transactions, meta.cardAccount);
+    syncStatementBankAndCard('BAC', activeSpendingCard);
+}
+
+/**
+ * Normalizes a parsed BAC row (from either PDF coordinates or HTML cells) into a ReconState transaction.
+ */
+function buildBacTransaction({ idNum, parsedDate, reference, description, rawAmount, currency, cardDigits, holderName }) {
+    if (!rawAmount || !parsedDate) return null;
+    const cleanRaw = rawAmount.trim();
+    if (!cleanRaw || cleanRaw === '$' || cleanRaw === 'C$' || cleanRaw === '.00') return null;
+
+    let isCredit = cleanRaw.endsWith('-');
+    const cleanNum = cleanRaw.replace(/[C\$,\s\-]/gi, '');
+    const amount = parseFloat(cleanNum);
+    if (isNaN(amount) || amount === 0) return null;
+
+    const descUpper = (description || '').toUpperCase();
+    if (descUpper.includes('SU PAGO') || descUpper.includes('BONIFICACION') || descUpper.includes('DEVOLUC')) {
+        isCredit = true;
+    }
+
+    const cleanRef = (reference || '').replace(/\s+/g, ' ').trim();
+    return {
+        id: 'tx-' + idNum,
+        dateStr: parsedDate.formattedDateStr,
+        date: parsedDate.dateObj,
+        description: description,
+        amount: Math.abs(amount),
+        type: isCredit ? 'credit' : 'charge',
+        matched: false,
+        invoice: null,
+        reference: cleanRef || ('BAC-' + idNum),
+        currency: currency,
+        cardDigits: cardDigits,
+        holderName: holderName
+    };
+}
+
+// --- HTML STATEMENT PARSER (BAC CREDOMATIC) ---
 
 async function parseBacHtmlStatement(htmlText) {
     let idCounter = ReconState.transactions.length + 1;
-    
+
     const parser = new DOMParser();
     const doc = parser.parseFromString(htmlText, 'text/html');
-    
-    let cardAccount = '3939';
-    let statementYear = new Date().getFullYear();
-    let statementMonth = new Date().getMonth() + 1;
-    let clientName = 'SILVA INTERNACIONAL SA';
-    
-    // 1. Extract metadata from document
-    const bodyText = doc.body ? doc.body.textContent : htmlText;
-    
-    // Cut-off date: "Fecha de Corte"
-    const cutOffMatch = bodyText.match(/Fecha de Corte[\s\S]*?(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/i) ||
-                         htmlText.match(/Fecha de Corte[\s\S]*?<td[^>]*>(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/i);
-    if (cutOffMatch) {
-        const day = parseInt(cutOffMatch[1], 10);
-        const month = parseInt(cutOffMatch[2], 10);
-        let year = parseInt(cutOffMatch[3], 10);
-        if (year < 100) year += 2000;
-        statementYear = year;
-        statementMonth = month;
-        console.log(`[BAC Parser] Fecha de Corte detectada: ${day}/${month}/${year}`);
-    }
-    
-    // Account Number
-    const accountMatch = bodyText.match(/N[úu]mero de Cuenta[\s\S]*?(?:X+|\*+)?(\d{4})/i) ||
-                          htmlText.match(/N[úu]mero de Cuenta[\s\S]*?<td[^>]*>([^<]+)/i);
-    if (accountMatch) {
-        const accDigits = (accountMatch[1] || '').match(/(\d{4})/);
-        if (accDigits) cardAccount = accDigits[1];
-    }
-    
-    // Client Name
-    const clientMatch = htmlText.match(/Cliente[\s\S]*?<td[^>]*>([^<]+)/i);
-    if (clientMatch) {
-        clientName = clientMatch[1].replace(/<[^>]+>/g, '').trim();
-    }
-    
-    // Auto-sync bank & card setting to BAC if not already set
-    if (window.AppState && window.AppState.settings) {
-        window.AppState.settings.bank = 'BAC';
-        window.AppState.settings.reconCard = cardAccount;
-        if (typeof window.saveSettingsToStorage === 'function') {
-            window.saveSettingsToStorage();
-        }
-        if (typeof window.updateReconCardUI === 'function') {
-            window.updateReconCardUI();
-        }
-    }
-    
-    // Auto-update month / year in save modal
-    if (reconElements.selectSaveMonth) {
-        reconElements.selectSaveMonth.value = statementMonth;
-    }
-    if (reconElements.inputSaveYear) {
-        reconElements.inputSaveYear.value = statementYear;
-    }
-    
-    // 2. Find transaction table
     const tables = Array.from(doc.querySelectorAll('table'));
+
+    // Detect incomplete Excel Frameset HTML stubs early so user gets an actionable error
+    if (tables.length === 0 && /Excel Workbook Frameset|<frameset\b/i.test(htmlText)) {
+        throw new Error('El archivo HTML seleccionado es solo un índice de Excel (Frameset) sin tabla de movimientos. Sube el archivo HTML completo descargado del banco o el PDF de BAC Credomatic.');
+    }
+
+    const bodyText = doc.body ? doc.body.textContent : htmlText;
+    const meta = parseBacMetadata(bodyText, htmlText);
+
+    syncStatementBankAndCard('BAC', meta.cardAccount);
+    
+    // Find transaction table
     let txTable = tables.find(t => {
         const text = t.textContent;
         return (/referencia/i.test(text) || /fecha/i.test(text)) && 
@@ -1313,17 +1717,11 @@ async function parseBacHtmlStatement(htmlText) {
     }
     
     if (!txTable) {
-        addLog('No se encontró la tabla de transacciones de BAC en el archivo HTML.', 'error');
-        return;
+        throw new Error('No se encontró la tabla de transacciones de BAC Credomatic en el archivo HTML seleccionado.');
     }
-    
-    const monthMap = {
-        'ENE': 1, 'FEB': 2, 'MAR': 3, 'ABR': 4, 'MAY': 5, 'JUN': 6,
-        'JUL': 7, 'AGO': 8, 'SEP': 9, 'SET': 9, 'OCT': 10, 'NOV': 11, 'DIC': 12
-    };
 
-    let currentSubCard = cardAccount;
-    let currentHolder = clientName;
+    let currentSubCard = meta.cardAccount;
+    let currentHolder = meta.clientName;
     
     const trElements = Array.from(txTable.querySelectorAll('tr'));
     
@@ -1353,82 +1751,40 @@ async function parseBacHtmlStatement(htmlText) {
             }
         }
         
-        // Validate date column (must be MES/DD or DD/MES)
-        const dateMatch = colDate.match(/^([A-Za-z]{3})[\/\-](\d{1,2})$/i) || colDate.match(/^(\d{1,2})[\/\-]([A-Za-z]{3})$/i);
-        if (!dateMatch) {
+        const parsedDate = parseBacDateToken(colDate, meta.statementMonth, meta.statementYear);
+        if (!parsedDate) {
             return; // Skip summary rows, headers, footers
         }
         
-        let mStr, dStr;
-        if (isNaN(parseInt(dateMatch[1], 10))) {
-            mStr = dateMatch[1].toUpperCase();
-            dStr = dateMatch[2];
-        } else {
-            dStr = dateMatch[1];
-            mStr = dateMatch[2].toUpperCase();
-        }
-        const monthNum = monthMap[mStr] || statementMonth;
-        const dayNum = parseInt(dStr, 10);
-        const dateObj = new Date(statementYear, monthNum - 1, dayNum);
-        const formattedDateStr = `${String(dayNum).padStart(2, '0')}/${String(monthNum).padStart(2, '0')}/${statementYear}`;
-        
         // Amount and Currency determination
-        let amount = 0;
+        let rawAmount = '';
         let currency = 'NIO';
-        let isCredit = false;
-        
         if (colUSD && colUSD !== '$' && colUSD !== '.00') {
             currency = 'USD';
-            if (colUSD.endsWith('-')) isCredit = true;
-            const cleanNum = colUSD.replace(/[\$,\s\-]/g, '');
-            amount = parseFloat(cleanNum);
+            rawAmount = colUSD;
         } else if (colNIO && colNIO !== 'C$' && colNIO !== '.00') {
             currency = 'NIO';
-            if (colNIO.endsWith('-')) isCredit = true;
-            const cleanNum = colNIO.replace(/[C\$,\s\-]/g, '');
-            amount = parseFloat(cleanNum);
+            rawAmount = colNIO;
         }
-        
-        if (isNaN(amount) || amount === 0) return;
-        
-        const descUpper = colDesc.toUpperCase();
-        if (descUpper.includes('SU PAGO') || descUpper.includes('BONIFICACION') || descUpper.includes('DEVOLUC')) {
-            isCredit = true;
-        }
-        
-        ReconState.transactions.push({
-            id: 'tx-' + (idCounter++),
-            dateStr: formattedDateStr,
-            date: dateObj,
+
+        const tx = buildBacTransaction({
+            idNum: idCounter,
+            parsedDate: parsedDate,
+            reference: colRef,
             description: colDesc,
-            amount: Math.abs(amount),
-            type: isCredit ? 'credit' : 'charge',
-            matched: false,
-            invoice: null,
-            reference: colRef.replace(/\s+/g, ' ').trim(),
+            rawAmount: rawAmount,
             currency: currency,
-            cardDigits: currentSubCard || cardAccount,
+            cardDigits: currentSubCard || meta.cardAccount,
             holderName: currentHolder
         });
+        if (tx) {
+            idCounter++;
+            ReconState.transactions.push(tx);
+        }
     });
 
-    // Automatically detect the active spending card (the plastic with actual purchases/charges)
-    const chargeCards = [...new Set(ReconState.transactions.filter(t => t.type === 'charge').map(t => t.cardDigits))];
-    const activeSpendingCard = chargeCards.length > 0 ? chargeCards[0] : (ReconState.transactions.some(t => t.cardDigits === '7526') ? '7526' : cardAccount);
-
-    ReconState.statementBank = 'BAC';
-    ReconState.statementCardDigits = activeSpendingCard;
-
-    if (window.AppState && window.AppState.settings) {
-        window.AppState.settings.bank = 'BAC';
-        window.AppState.settings.reconCard = activeSpendingCard;
-        if (typeof window.saveSettingsToStorage === 'function') {
-            window.saveSettingsToStorage();
-        }
-        if (typeof window.updateReconCardUI === 'function') {
-            window.updateReconCardUI();
-        }
-    }
+    const activeSpendingCard = resolveBacSpendingCard(ReconState.transactions, meta.cardAccount);
+    syncStatementBankAndCard('BAC', activeSpendingCard);
 }
 
 // --- CORPORATE CARD SELECTOR CONTROLLER ---
@@ -1725,17 +2081,26 @@ function classifyAndExtractDocument(text, fileName) {
     if (purchaseOrderScore > invoiceScore && purchaseOrderScore > retentionScore && purchaseOrderScore >= 20) {
         docType = 'orden_compra';
     } else if (retentionScore > invoiceScore && retentionScore >= 8) {
-        const isAlmaOfficial = hasAlmaOfficial || /alcald[ií]a|alma|arbitrios|impuesto\s+municipal|imi\b/i.test(textNorm) || fileNorm.includes("alma") || fileNorm.includes("municipal");
-        const isDgiOfficialDoc = hasDgiOfficial || /dgi|ingresos|hacienda|rentas?\s+de\s+actividades|grandes\s+contribuyentes|lct\b/i.test(textNorm) || fileNorm.includes("dgi");
+        const textHasAlma = hasAlmaOfficial || /alcald[ií]a|alma|arbitrios|impuesto\s+municipal|\bimi\b/i.test(textNorm);
+        const textHasDgi = hasDgiOfficial || /\bdgi\b|ingresos|hacienda|rentas?\s+de\s+actividades|grandes\s+contribuyentes|\blct\b/i.test(textNorm);
+        const fileHasAlma = fileNorm.includes("alma") || fileNorm.includes("municipal");
+        const fileHasDgi = fileNorm.includes("dgi");
+
+        const isAlmaOfficial = textHasAlma || (!textHasDgi && fileHasAlma);
+        const isDgiOfficialDoc = textHasDgi || (!textHasAlma && fileHasDgi);
         
-        const isExemption = hasConstanciaNoRetencion || hasExemptionHeader || textNorm.includes("exencion") || textNorm.includes("exento") || fileNorm.includes("exencion") || fileNorm.includes("exoneracion");
+        const isExemption = hasConstanciaNoRetencion || hasExemptionHeader || textNorm.includes("exencion") || textNorm.includes("exento") || fileNorm.includes("exencion") || fileNorm.includes("exoneracion") || fileNorm.includes("no retenedor");
         
         if (isExemption) {
-            if (isAlmaOfficial && !isDgiOfficialDoc) {
+            if (textHasAlma && textHasDgi) {
+                docType = 'exencion';
+            } else if (isAlmaOfficial && !isDgiOfficialDoc) {
                 docType = 'exencion_alma';
             } else if (isDgiOfficialDoc && !isAlmaOfficial) {
                 docType = 'exencion_dgi';
-            } else if (hasRetencionMunicipal || /alcald[ií]a|alma/i.test(textNorm)) {
+            } else if (fileHasAlma && fileHasDgi) {
+                docType = 'exencion';
+            } else if (hasRetencionMunicipal || /alcald[ií]a|alma/i.test(textNorm) || fileHasAlma) {
                 docType = 'exencion_alma';
             } else {
                 docType = 'exencion_dgi';
@@ -1749,8 +2114,8 @@ function classifyAndExtractDocument(text, fileName) {
     
     // Guess currency: default to NIO unless there's an explicit USD keyword/symbol or international US commerce
     let currency = 'NIO';
-    const isUsVendor = /gestioo|generator\s*magic|gosq\.com|mi\s+us|fl\s+us|stripe|apple\.com|google|amazon|github|cloudflare|digitalocean|paypal/i.test(textLower) ||
-                       /gestioo|generator\s*magic|gosq\.com/i.test(baseFileName.toLowerCase());
+    const isUsVendor = /atomchat|\batom\b|gestioo|generator\s*magic|gosq\.com|mi\s+us|fl\s+us|stripe|apple\.com|google|amazon|github|cloudflare|digitalocean|paypal/i.test(textLower) ||
+                       /atomchat|\batom\b|gestioo|generator\s*magic|gosq\.com/i.test(baseFileName.toLowerCase());
     const hasExplicitUSD = /\$|usd|u\.s\.d|dollars|dolares|dólares/i.test(textLower) || baseFileName.toLowerCase().includes('usd');
     const hasNIO = /c\s*\$|c\s*s\s*\$|cordoba|córdoba|cór/i.test(textLower) || 
                     /\bruc\b/i.test(textLower) ||
@@ -2091,6 +2456,9 @@ function checkBusinessNameMatch(txDescription, invoice) {
         { keys: ['mcgregor', 'casa mcgregor'], match: ['mcgregor', 'casa mcgregor', 'casa comercial mcgregor'] },
         { keys: ['gestioo', 'creative universe', 'software taller'], match: ['gestioo', 'creative universe', 'software taller'] },
         { keys: ['generator magic', 'gosq.com'], match: ['generator magic', 'gosq.com', 'generac'] },
+        { keys: ['atomchat'], match: ['atomchat', 'atom chat', 'atom'] },
+        { keys: ['frio aire', 'frioaire'], match: ['frio aire', 'frioaire'] },
+        { keys: ['punto frio', 'puntofrio'], match: ['punto frio', 'puntofrio'] },
         { keys: ['cortez', 'sanqui', 'cortez sanqui'], match: ['cortez', 'sanqui', 'cortez sanqui', 'cortez-sanqui', 'sanqui cortez'] }
     ];
 

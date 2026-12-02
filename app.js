@@ -308,7 +308,7 @@ function applyTheme() {
 
 function initNavigation() {
     const menuItems = [
-        { id: 'menu-reconciliation', viewId: 'view-reconciliation', title: 'Rendición de Cuentas', subtitle: 'Concilia facturas (ZIP) con tu estado de cuenta BANPRO (PDF)' },
+        { id: 'menu-reconciliation', viewId: 'view-reconciliation', title: 'Rendición de Cuentas', subtitle: 'Concilia facturas (ZIP o PDFs) con tu estado de cuenta Banpro o BAC' },
         { id: 'menu-availability', viewId: 'view-availability', title: 'Disponibilidad de Tarjetas', subtitle: 'Extrae saldos disponibles de los PDFs de Tesorería' },
         { id: 'menu-accounting', viewId: 'view-accounting', title: 'Modo Contable - Costeo de Mano de Obra', subtitle: 'Identifica y procesa los códigos de mano de obra por unidad de negocio desde la sábana de ventas' },
         { id: 'menu-settings', viewId: 'view-settings', title: 'Configuración de Parámetros', subtitle: 'Administra tus tarjetas corporativas y variables de sistema' }
