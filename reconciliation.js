@@ -19,6 +19,7 @@ const ReconState = {
     activeTxToUnlink: null, // holds active transaction being unlinked
     uploadIsReimbursement: false
 };
+if (typeof window !== 'undefined') window.ReconState = ReconState;
 
 // DOM Elements
 const reconElements = {
@@ -685,6 +686,10 @@ async function processFiles() {
                             try {
                                 const ocrResult = await runSmartOCR(worker, imageSrc, pageItemName);
                                 text = ocrResult.text;
+                                if (ocrResult.rotatedSrc) {
+                                    imageSrc = ocrResult.rotatedSrc;
+                                    base64 = ocrResult.rotatedSrc;
+                                }
                                 addLog(`OCR finalizado para ${pageItemName} (Confianza: ${ocrResult.confidence}%).`, 'success');
                             } catch (ocrErr) {
                                 console.error("OCR error on PDF page:", ocrErr);
@@ -716,6 +721,7 @@ async function processFiles() {
                             currency: docDetails.currency,
                             purchaseOrderRef: docDetails.purchaseOrderRef || null,
                             providerRuc: docDetails.providerRuc || null,
+                            partialRucDigits: docDetails.partialRucDigits || null,
                             hasSinsaRuc: docDetails.hasSinsaRuc || false,
                             matched: false,
                             lowQuality: isLowQuality,
@@ -729,8 +735,8 @@ async function processFiles() {
                 // Image file
                 addLog(`Procesando imagen: ${fileEntry.name}...`, 'info');
                 try {
-                    const base64 = await blobToBase64(fileEntry.blob);
-                    const imageSrc = base64;
+                    let base64 = await blobToBase64(fileEntry.blob);
+                    let imageSrc = base64;
                     
                     addLog(`Optimizando imagen y ejecutando OCR Inteligente: ${fileEntry.name}...`, 'info');
                     let text = "";
@@ -739,6 +745,10 @@ async function processFiles() {
                         const ocrResult = await runSmartOCR(worker, imageSrc, fileEntry.name);
                         text = ocrResult.text;
                         confidence = ocrResult.confidence || 0;
+                        if (ocrResult.rotatedSrc) {
+                            imageSrc = ocrResult.rotatedSrc;
+                            base64 = ocrResult.rotatedSrc;
+                        }
                     }
                     
                     const docDetails = classifyAndExtractDocument(text, fileEntry.name);
@@ -763,6 +773,7 @@ async function processFiles() {
                         currency: docDetails.currency,
                         purchaseOrderRef: docDetails.purchaseOrderRef || null,
                         providerRuc: docDetails.providerRuc || null,
+                        partialRucDigits: docDetails.partialRucDigits || null,
                         hasSinsaRuc: docDetails.hasSinsaRuc || false,
                         matched: false,
                         lowQuality: isLowQuality,
@@ -848,47 +859,154 @@ function loadImageElement(src) {
 }
 
 /**
- * Advanced local canvas image preprocessor:
- * 1. Smart bicubic upscaling to guarantee high character pixel density.
- * 2. Grayscale conversion with human luminance weighting.
- * 3. Dynamic contrast normalization (histogram stretching).
- * 4. Adaptive local window binarization (Bradley-Roth algorithm) to remove shadows and creases.
+ * Fast <5ms projection-profile detector for 90-degree rotated/sideways document images.
  */
-async function preprocessImageForOCR(imageSrc, mode = 'adaptive') {
+function detectImageTextOrientation(img) {
     try {
-        const img = await loadImageElement(imageSrc);
+        const ow = img.naturalWidth || img.width;
+        const oh = img.naturalHeight || img.height;
+        if (!ow || !oh) return { isSideways: false, ratio: 1.0 };
+
+        const scale = 400 / Math.max(ow, oh);
+        const pw = Math.max(32, Math.round(ow * scale));
+        const ph = Math.max(32, Math.round(oh * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = pw;
+        canvas.height = ph;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(img, 0, 0, pw, ph);
+        const pd = ctx.getImageData(0, 0, pw, ph).data;
+
+        const lum = new Uint8Array(pw * ph);
+        let totalLum = 0;
+        for (let i = 0, p = 0; i < pd.length; i += 4, p++) {
+            const g = (pd[i] * 77 + pd[i + 1] * 150 + pd[i + 2] * 29) >> 8;
+            lum[p] = g;
+            totalLum += g;
+        }
+        const thresh = (totalLum / (pw * ph)) * 0.85;
+        const rowSum = new Float64Array(ph);
+        const colSum = new Float64Array(pw);
+        for (let y = 0; y < ph; y++) {
+            const rowBase = y * pw;
+            for (let x = 0; x < pw; x++) {
+                if (lum[rowBase + x] < thresh) {
+                    rowSum[y]++;
+                    colSum[x]++;
+                }
+            }
+        }
+        const normStd = (arr, div) => {
+            let mean = 0;
+            for (let k = 0; k < arr.length; k++) mean += arr[k];
+            mean /= arr.length;
+            let vr = 0;
+            for (let k = 0; k < arr.length; k++) {
+                const d = arr[k] - mean;
+                vr += d * d;
+            }
+            return Math.sqrt(vr / arr.length) / (div || 1);
+        };
+        const rStd = normStd(rowSum, pw);
+        const cStd = normStd(colSum, ph);
+        const ratio = rStd / (cStd + 1e-9);
+        return { isSideways: ratio < 0.85, ratio };
+    } catch (e) {
+        return { isSideways: false, ratio: 1.0 };
+    }
+}
+
+function renderRotatedColorBase64(img, rotateDeg) {
+    const ow = img.naturalWidth || img.width;
+    const oh = img.naturalHeight || img.height;
+    const scale = Math.min(1.0, 1800 / Math.max(ow, oh));
+    const sw = Math.round(ow * scale);
+    const sh = Math.round(oh * scale);
+    const c = document.createElement('canvas');
+    if (rotateDeg === 90 || rotateDeg === 270) {
+        c.width = sh;
+        c.height = sw;
+    } else {
+        c.width = sw;
+        c.height = sh;
+    }
+    const ctx = c.getContext('2d');
+    ctx.save();
+    if (rotateDeg === 270) {
+        ctx.translate(0, c.height);
+        ctx.rotate(-Math.PI / 2);
+    } else if (rotateDeg === 90) {
+        ctx.translate(c.width, 0);
+        ctx.rotate(Math.PI / 2);
+    } else if (rotateDeg === 180) {
+        ctx.translate(c.width, c.height);
+        ctx.rotate(Math.PI);
+    }
+    ctx.drawImage(img, 0, 0, sw, sh);
+    ctx.restore();
+    return c.toDataURL('image/jpeg', 0.9);
+}
+
+/**
+ * Advanced local canvas image preprocessor:
+ * 1. Rotation normalization (0 / 90 / 180 / 270) when text orientation is sideways/inverted.
+ * 2. Optimal scaling (~1650px for gray_stretch, ~1800px for adaptive) to maximize speed & crispness.
+ * 3. Dynamic contrast normalization (2nd-98th percentile histogram stretching) preserving dot-matrix & colored pen.
+ * 4. Optional Bradley-Roth adaptive binarization for shadowed camera captures.
+ */
+async function preprocessImageForOCR(imageSrc, mode = 'gray_stretch', rotateDeg = 0, preloadedImg = null) {
+    try {
+        const img = preloadedImg || await loadImageElement(imageSrc);
         const origW = img.naturalWidth || img.width;
         const origH = img.naturalHeight || img.height;
         if (!origW || !origH) return imageSrc;
 
-        // 1. Calculate Target Scale (aim for 1800 - 2400px width/height for optimal OCR text height)
-        let scale = 1.0;
-        const minDim = Math.min(origW, origH);
         const maxDim = Math.max(origW, origH);
-        if (minDim < 1400) {
-            scale = Math.min(2.5, Math.max(1.4, 1800 / minDim));
-        } else if (maxDim > 3200) {
-            scale = 3200 / maxDim;
+        const targetMax = mode === 'adaptive' ? 1850 : 1650;
+        let scale = 1.0;
+        if (maxDim < targetMax) {
+            scale = Math.min(1.5, targetMax / maxDim);
+        } else if (maxDim > 2100) {
+            scale = targetMax / maxDim;
         }
 
-        const width = Math.round(origW * scale);
-        const height = Math.round(origH * scale);
+        const sw = Math.round(origW * scale);
+        const sh = Math.round(origH * scale);
 
         const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
+        if (rotateDeg === 90 || rotateDeg === 270) {
+            canvas.width = sh;
+            canvas.height = sw;
+        } else {
+            canvas.width = sw;
+            canvas.height = sh;
+        }
+        const width = canvas.width;
+        const height = canvas.height;
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
-        ctx.drawImage(img, 0, 0, width, height);
+        ctx.save();
+        if (rotateDeg === 270) {
+            ctx.translate(0, height);
+            ctx.rotate(-Math.PI / 2);
+        } else if (rotateDeg === 90) {
+            ctx.translate(width, 0);
+            ctx.rotate(Math.PI / 2);
+        } else if (rotateDeg === 180) {
+            ctx.translate(width, height);
+            ctx.rotate(Math.PI);
+        }
+        ctx.drawImage(img, 0, 0, sw, sh);
+        ctx.restore();
 
         const imgData = ctx.getImageData(0, 0, width, height);
         const data = imgData.data;
         const totalPixels = width * height;
         const gray = new Uint8Array(totalPixels);
 
-        // 2. Grayscale conversion
+        // 2. Grayscale conversion with human luminance weighting
         for (let i = 0, p = 0; i < data.length; i += 4, p++) {
             gray[p] = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
         }
@@ -934,6 +1052,17 @@ async function preprocessImageForOCR(imageSrc, mode = 'adaptive') {
             else stretched[p] = Math.round(((v - minLum) / range) * 255);
         }
 
+        if (mode === 'gray_stretch') {
+            for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+                const g = stretched[p];
+                data[i] = g;
+                data[i + 1] = g;
+                data[i + 2] = g;
+            }
+            ctx.putImageData(imgData, 0, 0);
+            return canvas.toDataURL('image/png');
+        }
+
         // 4. Bradley-Roth Adaptive Thresholding using Integral Image
         const integral = new Float64Array(totalPixels);
         for (let y = 0; y < height; y++) {
@@ -947,7 +1076,7 @@ async function preprocessImageForOCR(imageSrc, mode = 'adaptive') {
 
         const S = Math.max(16, Math.round(width / 16));
         const s2 = Math.round(S / 2);
-        const T = 0.14; // Threshold factor (14% below local neighborhood mean)
+        const T = 0.12; // Threshold factor (12% below local neighborhood mean)
 
         for (let y = 0; y < height; y++) {
             const y1 = Math.max(0, y - s2);
@@ -988,80 +1117,114 @@ async function preprocessImageForOCR(imageSrc, mode = 'adaptive') {
     }
 }
 
+function isStrongOcrExtraction(details, text, conf) {
+    const cleanLen = (text || '').trim().length;
+    if (cleanLen < 40) return false;
+    if (details.docType === 'exencion' || details.docType === 'exencion_dgi' || details.docType === 'exencion_alma') {
+        return conf >= 55 && cleanLen >= 60;
+    }
+    if (details.docType === 'retencion_ir' || details.docType === 'retencion_municipal') {
+        return conf >= 58 && cleanLen >= 50 && (!!details.invoiceRef || !!details.baseAmount || !!details.withheldAmount || !!details.date || !!details.partialRucDigits || !!details.providerRuc);
+    }
+    return details.amount !== null && details.date !== null && conf >= 55;
+}
+
+function scoreOcrCandidate(cand) {
+    let s = (cand.conf || 0) * 0.5;
+    if (cand.details.docType !== 'invoice') s += 35;
+    if (cand.details.amount) s += 55;
+    if (cand.details.date) s += 30;
+    if (cand.details.invoiceRef) s += 20;
+    if (cand.details.providerRuc || cand.details.hasSinsaRuc) s += 15;
+    const alphaWords = ((cand.text || '').match(/[a-zA-ZñÑáéíóúÁÉÍÓÚ]{4,}/g) || []).length;
+    s += Math.min(alphaWords, 30);
+    return s;
+}
+
 /**
- * Multi-Pass Smart OCR Engine
+ * Multi-Pass Smart OCR Engine with <5ms Auto-Orientation & Fast Contrast-Stretch Pass 1
  */
 async function runSmartOCR(worker, imageSrc, fileName = "") {
     if (!worker) return { text: "", confidence: 0 };
     
     try {
-        // Pass 1: Run with Adaptive Local Thresholding & Upscaling
-        const preprocessedSrc = await preprocessImageForOCR(imageSrc, 'adaptive');
-        const res1 = await worker.recognize(preprocessedSrc);
+        const img = await loadImageElement(imageSrc);
+        const orient = detectImageTextOrientation(img);
+        let primaryRot = orient.isSideways ? 270 : 0;
+
+        // Pass 1: Contrast-stretched grayscale (fast, preserves dot-matrix & colored pen, handles sideways auto-rotation)
+        const pass1Src = await preprocessImageForOCR(imageSrc, 'gray_stretch', primaryRot, img);
+        const res1 = await worker.recognize(pass1Src);
         const text1 = res1.data.text || "";
         const conf1 = res1.data.confidence || 0;
-
-        // Check if Pass 1 yielded a strong extraction
         const details1 = classifyAndExtractDocument(text1, fileName);
-        const hasGoodData = (details1.amount !== null || details1.invoiceRef !== null) && text1.trim().length >= 40 && conf1 >= 55;
 
-        if (hasGoodData) {
-            return { text: text1, confidence: conf1, preprocessedSrc: preprocessedSrc };
+        const candidates = [{ text: text1, conf: conf1, details: details1, src: pass1Src, rot: primaryRot }];
+
+        if (isStrongOcrExtraction(details1, text1, conf1)) {
+            return {
+                text: text1,
+                confidence: conf1,
+                preprocessedSrc: pass1Src,
+                rotatedSrc: primaryRot !== 0 ? renderRotatedColorBase64(img, primaryRot) : null
+            };
         }
 
-        // Pass 2: Fallback on Grayscale-Normalized Image
-        const graySrc = await preprocessImageForOCR(imageSrc, 'grayscale_only');
-        const res2 = await worker.recognize(graySrc);
+        // If sideways image yielded weak/upside-down text on 270deg, test 90deg immediately
+        if (orient.isSideways && (conf1 < 58 || !isStrongOcrExtraction(details1, text1, conf1))) {
+            const altRotSrc = await preprocessImageForOCR(imageSrc, 'gray_stretch', 90, img);
+            const resAlt = await worker.recognize(altRotSrc);
+            const textAlt = resAlt.data.text || "";
+            const confAlt = resAlt.data.confidence || 0;
+            const detailsAlt = classifyAndExtractDocument(textAlt, fileName);
+            candidates.push({ text: textAlt, conf: confAlt, details: detailsAlt, src: altRotSrc, rot: 90 });
+
+            if (isStrongOcrExtraction(detailsAlt, textAlt, confAlt)) {
+                return {
+                    text: textAlt,
+                    confidence: confAlt,
+                    preprocessedSrc: altRotSrc,
+                    rotatedSrc: renderRotatedColorBase64(img, 90)
+                };
+            }
+        }
+
+        candidates.sort((a, b) => scoreOcrCandidate(b) - scoreOcrCandidate(a));
+        const bestSoFar = candidates[0];
+
+        // Pass 2: Bradley-Roth adaptive binarization on best orientation (only when shadows/creases hurt Pass 1)
+        const adaptiveSrc = await preprocessImageForOCR(imageSrc, 'adaptive', bestSoFar.rot, img);
+        const res2 = await worker.recognize(adaptiveSrc);
         const text2 = res2.data.text || "";
         const conf2 = res2.data.confidence || 0;
         const details2 = classifyAndExtractDocument(text2, fileName);
+        candidates.push({ text: text2, conf: conf2, details: details2, src: adaptiveSrc, rot: bestSoFar.rot });
 
-        if (details2.amount && details2.date && conf2 >= 55) {
-            return { text: text2, confidence: conf2, preprocessedSrc: graySrc };
+        // Pass 3: 180deg flip check ONLY if horizontal document still looks upside down (very low confidence & no fields)
+        if (!orient.isSideways && bestSoFar.conf < 48 && conf2 < 48 && !bestSoFar.details.amount && !details2.amount) {
+            const flipSrc = await preprocessImageForOCR(imageSrc, 'gray_stretch', 180, img);
+            const res3 = await worker.recognize(flipSrc);
+            const text3 = res3.data.text || "";
+            const conf3 = res3.data.confidence || 0;
+            const details3 = classifyAndExtractDocument(text3, fileName);
+            candidates.push({ text: text3, conf: conf3, details: details3, src: flipSrc, rot: 180 });
         }
 
-        // Pass 3: Test on original Raw Image (crucial for colored, dot-matrix, thermal, or shadow receipts where binarization degrades text)
-        let text3 = "";
-        let conf3 = 0;
-        try {
-            const res3 = await worker.recognize(imageSrc);
-            text3 = res3.data.text || "";
-            conf3 = res3.data.confidence || 0;
-        } catch (rawPassErr) {
-            console.warn("Pass 3 raw OCR pass error:", rawPassErr);
-        }
-        const details3 = classifyAndExtractDocument(text3, fileName);
-
-        // Score candidates based on information yield (Amount: 50pts, Date: 30pts, Invoice#: 20pts, Merchant match: 20pts, + Confidence)
-        const candidates = [
-            { text: text1, conf: conf1, details: details1, src: preprocessedSrc },
-            { text: text2, conf: conf2, details: details2, src: graySrc },
-            { text: text3, conf: conf3, details: details3, src: imageSrc }
-        ];
-
-        candidates.sort((a, b) => {
-            const score = (c) => {
-                let s = (c.conf || 0) * 0.4;
-                if (c.details.amount) s += 50;
-                if (c.details.date) s += 30;
-                if (c.details.invoiceRef) s += 20;
-                if (c.details.hasSinsaRuc) s += 15;
-                if (c.text.trim().length >= 40) s += 10;
-                return s;
-            };
-            return score(b) - score(a);
-        });
-
+        candidates.sort((a, b) => scoreOcrCandidate(b) - scoreOcrCandidate(a));
         const best = candidates[0];
-        return { text: best.text, confidence: best.conf, preprocessedSrc: best.src };
+        return {
+            text: best.text,
+            confidence: best.conf,
+            preprocessedSrc: best.src,
+            rotatedSrc: best.rot !== 0 ? renderRotatedColorBase64(img, best.rot) : null
+        };
     } catch (ocrErr) {
         console.error("Smart OCR error:", ocrErr);
-        // Direct fallback to raw
         try {
             const rawRes = await worker.recognize(imageSrc);
-            return { text: rawRes.data.text || "", confidence: rawRes.data.confidence || 0 };
+            return { text: rawRes.data.text || "", confidence: rawRes.data.confidence || 0, rotatedSrc: null };
         } catch (rawErr) {
-            return { text: "", confidence: 0 };
+            return { text: "", confidence: 0, rotatedSrc: null };
         }
     }
 }
@@ -1926,48 +2089,97 @@ function normalizeTextForClassification(str) {
               .trim();
 }
 
+const SINSA_RUC = 'J0310000001812';
+const INVALID_INV_REF_WORDS = new Set([
+    'SERIE', 'CONTADO', 'CREDITO', 'FOLIO', 'RECEIPT', 'NODE', 'NO', 'FECHA',
+    'CLIENTE', 'DETALLE', 'TOTAL', 'SUBTOTAL', 'ORIGINAL', 'COPIA', 'VENTA',
+    'DE', 'DEL', 'RECIBO', 'FACTURA', 'NUMERO', 'PAGOS', 'MONTO', 'SIN', 'ANULADO'
+]);
+
+function isValidInvoiceRefToken(token) {
+    if (!token) return false;
+    const clean = String(token).trim().toUpperCase();
+    if (clean.length < 3 || INVALID_INV_REF_WORDS.has(clean)) return false;
+    // Must contain at least one digit so printed labels like "SERIE" or "CONTADO" are never picked
+    return /\d/.test(clean) && !/^0+$/.test(clean);
+}
+
+function isSinsaRucCandidate(cand) {
+    if (!cand) return false;
+    const norm = cand.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    return /^[JG3][O0]310{6}181[2Z]$/.test(norm) || norm === SINSA_RUC;
+}
+
 /**
- * Intelligent Nicaraguan RUC & Cédula Extractor
- * Matches:
- * 1. Explicit labels: "RUC: J0310000001812", "R.U.C. No. 001-200785-0012Y", "RUC # J0310000123456"
- * 2. Persona Jurídica format: J followed by 13 digits (e.g. J0310000001812, J-0310-000001812)
- * 3. Persona Natural format: Cédula (e.g. 001-200785-0012Y)
+ * Intelligent Nicaraguan RUC & Cédula Extractor (multi-match, excludes SINSA's own RUC J0310000001812)
  */
-function extractRUC(text, textNorm) {
-    if (!text) return null;
+function extractRucMetadata(text) {
+    if (!text) return { providerRuc: null, partialRucDigits: null, hasSinsaRuc: false };
     const cleanText = text.replace(/[\r\n]+/g, ' ');
-    
-    // 1. Direct label pattern: "RUC: J0310000001812", "R.U.C No. 001-200785-0012Y", "RUC: 0012007850012Y"
-    const labelMatch = cleanText.match(/(?:r\s*[\.\/]?\s*u\s*[\.\/]?\s*c|c[eé]dula|identificaci[o0]n|reg(?:istro)?\s*tributario)\s*[:#\.\s-]*([A-Za-z0-9\s\-–]{13,22})/i);
-    if (labelMatch) {
-        const candidate = labelMatch[1].replace(/[\s\-–\.]/g, '').toUpperCase();
-        if (/^[JG]\d{13}$/.test(candidate) || /^\d{13}[A-Z0-9]$/.test(candidate)) {
-            return candidate;
+    let hasSinsaRuc = false;
+    const vendorRucs = [];
+
+    const tryCandidate = (raw) => {
+        if (!raw) return;
+        let cand = raw.replace(/[\s\-–\.]/g, '').toUpperCase();
+        // Fix common OCR substitutions at start of Nicaraguan Persona Jurídica RUC (JO31 / 3031 / J03I -> J031)
+        cand = cand.replace(/^[JG3][O0]3[1I]/, 'J031').replace(/^JO31/, 'J031');
+        if (isSinsaRucCandidate(cand)) {
+            hasSinsaRuc = true;
+            return;
         }
-        if (candidate.length >= 13 && candidate.length <= 15) {
-            return candidate;
+        if (/^[JG]\d{13}$/.test(cand) || /^\d{13}[A-Z0-9]$/.test(cand)) {
+            if (!vendorRucs.includes(cand)) vendorRucs.push(cand);
         }
+    };
+
+    // 1. Direct label patterns (collect ALL matches across the document)
+    const rxLabel = /(?:r\s*[\.\/]?\s*u\s*[\.\/]?\s*c|c[eé]dula|identificaci[o0]n|reg(?:istro)?\s*tributario)\s*(?:no\.?|n[°º])?\s*[:#\.\s-]*([A-Za-z0-9\s\-–]{12,24})/gi;
+    let m;
+    while ((m = rxLabel.exec(cleanText)) !== null) {
+        tryCandidate(m[1]);
     }
-    
-    // 2. Persona Jurídica format (J + 13 digits)
-    const pjMatch = cleanText.match(/\b([JjGg]\s*[-–]?\s*\d{4}\s*[-–]?\s*\d{6}\s*[-–]?\s*\d{3,4})\b/);
-    if (pjMatch) {
-        const candidate = pjMatch[1].replace(/[\s\-–\.]/g, '').toUpperCase();
-        if (candidate.length >= 13 && candidate.length <= 15) {
-            return candidate;
-        }
+
+    // 2. Persona Jurídica format (J/G/3 + 13 digits)
+    const rxPj = /\b([JjGg3]\s*[-–]?\s*[Oo0]31\s*[-–]?\s*\d{1}\s*[-–]?\s*\d{6}\s*[-–]?\s*\d{3,4})\b/g;
+    while ((m = rxPj.exec(cleanText)) !== null) {
+        tryCandidate(m[1]);
     }
-    
+    const rxPjStd = /\b([JjGg]\s*[-–]?\s*\d{4}\s*[-–]?\s*\d{6}\s*[-–]?\s*\d{3,4})\b/g;
+    while ((m = rxPjStd.exec(cleanText)) !== null) {
+        tryCandidate(m[1]);
+    }
+
     // 3. Persona Natural format (Cédula: 001-200785-0012Y)
-    const pnMatch = cleanText.match(/\b(\d{3}\s*[-–]?\s*\d{6}\s*[-–]?\s*\d{4}[A-Za-z0-9])\b/);
-    if (pnMatch) {
-        const candidate = pnMatch[1].replace(/[\s\-–\.]/g, '').toUpperCase();
-        if (candidate.length >= 13 && candidate.length <= 15) {
-            return candidate;
+    const rxPn = /\b(\d{3}\s*[-–]?\s*\d{6}\s*[-–]?\s*\d{4}[A-Za-z0-9])\b/g;
+    while ((m = rxPn.exec(cleanText)) !== null) {
+        tryCandidate(m[1]);
+    }
+
+    // 4. Fallback partial tail digits (e.g. handwritten "N° DE RUC: _ ION 2262 10" -> "226210")
+    let partialRucDigits = null;
+    if (vendorRucs.length === 0) {
+        const lines = text.split('\n');
+        for (const line of lines) {
+            if (!/r\s*[\.\/]?\s*u\s*[\.\/]?\s*c/i.test(line)) continue;
+            if (/0000001812|1812/.test(line.replace(/\s+/g, ''))) continue;
+            const digitsOnly = line.replace(/[^0-9]/g, '');
+            if (digitsOnly.length >= 6 && !digitsOnly.endsWith('001812')) {
+                partialRucDigits = digitsOnly.slice(-6);
+                break;
+            }
         }
     }
-    
-    return null;
+
+    return {
+        providerRuc: vendorRucs.length > 0 ? vendorRucs[0] : null,
+        partialRucDigits,
+        hasSinsaRuc
+    };
+}
+
+function extractRUC(text, textNorm) {
+    return extractRucMetadata(text).providerRuc;
 }
 
 function classifyAndExtractDocument(text, fileName) {
@@ -2133,11 +2345,14 @@ function classifyAndExtractDocument(text, fileName) {
         currency = 'NIO';
     }
     
-    // Extract referenced invoice number from retentions (e.g. "# 18805")
+    // Extract referenced invoice number from retentions (e.g. "# 18805", "FACTURAS / RECIBOS: # 15260")
     let invoiceRef = null;
-    const invMatch = text.match(/(?:facturas?|recibos?|factura n[o°\.]|factura #|#)\s*(?:#|no\.)?\s*([A-Za-z0-9\-]{4,22})/i);
-    if (invMatch) {
-        invoiceRef = invMatch[1].trim();
+    const rxRetInvMatches = text.matchAll(/(?:facturas?\s*\/?\s*recibos?|factura\s*n[o°\.]|factura\s*#|recibos?\s*#|#)\s*(?:no\.?|n[°º\.])?\s*[:#\s]*([A-Za-z0-9\-]{3,22})/gi);
+    for (const m of rxRetInvMatches) {
+        if (isValidInvoiceRefToken(m[1])) {
+            invoiceRef = m[1].trim();
+            break;
+        }
     }
     
     let baseAmount = null;
@@ -2145,13 +2360,13 @@ function classifyAndExtractDocument(text, fileName) {
     
     if (docType === 'retencion_ir' || docType === 'retencion_municipal') {
         // Base amount imponible
-        const baseMatch = text.match(/(?:valor imponible|valor de la factura|valor factura|monto imponible|imponible)\s*(?:c\$|\$)?\s*([\d,]+\.\d{2})/i);
+        const baseMatch = text.match(/(?:valor imponible|valor de la factura|valor factura|monto imponible|imponible|compras de bienes)\s*(?:c\$|\$)?\s*([\d,]+\.\d{2})/i);
         if (baseMatch) {
             baseAmount = parseFloat(baseMatch[1].replace(/,/g, ''));
         }
         
         // Withheld amount
-        const withheldMatch = text.match(/(?:valor retenido|monto retenido|total retenido|retenido c\$|retenido \$)\s*(?:c\$|\$)?\s*([\d,]+\.\d{2})/i);
+        const withheldMatch = text.match(/(?:valor retenido|monto retenido|total retenido|retenido\s*c\$|retenido\s*\$)\s*(?:c\$|\$)?\s*([\d,]+\.\d{2})/i);
         if (withheldMatch) {
             withheldAmount = parseFloat(withheldMatch[1].replace(/,/g, ''));
         }
@@ -2162,7 +2377,10 @@ function classifyAndExtractDocument(text, fileName) {
     let date = null;
     let dateStr = "";
     let purchaseOrderRef = null;
-    let hasSinsaRuc = false;
+    const rucMeta = extractRucMetadata(text);
+    const providerRuc = rucMeta.providerRuc;
+    const partialRucDigits = rucMeta.partialRucDigits;
+    const hasSinsaRuc = rucMeta.hasSinsaRuc;
     
     if (docType === 'invoice') {
         const details = extractInvoiceDetails(text, fileName);
@@ -2171,18 +2389,23 @@ function classifyAndExtractDocument(text, fileName) {
         date = details.date;
         dateStr = details.dateStr;
         
-        // Invoice own number (supporting letters and hyphens: e.g. TMGA-FA-16787, MGA-FA-232473, AED06CE6-0072, 55627)
-        const ownInvMatch = text.match(/(?:factura\s*(?:n[o°\.]|#|numero)?|n[uú]mero\s+de\s+factura|invoice\s*(?:#|number|for\s+order\s*#)?|order\s*#)\s*[:#\s]*([A-Za-z0-9\-]{4,22})/i) ||
-                            text.match(/(?:factura n[o°\.]|factura #|no\.|factura|#)\s*(?:#|no\.)?\s*([A-Za-z0-9\-]{4,22})/i) ||
-                            text.match(/#(\d{4,10})/i);
-        if (ownInvMatch) {
-            invoiceRef = ownInvMatch[1].trim();
-        }
-        
-        // Extract Vendor RUC
-        const rucCandidate = extractRUC(text, textNorm);
-        if (rucCandidate) {
-            hasSinsaRuc = true;
+        // Invoice own number (supporting letters and hyphens: e.g. TMGA-FA-16787, MGA-FA-232473, AED06CE6-0072, H-00015260, No. 31347)
+        const invPatterns = [
+            /(?:invoice\s*(?:number|for\s*order\s*#?|#)|n[uú]mero\s+de\s+factura|order\s*#)\s*[:#\s]*([A-Za-z0-9\-]{3,22})/gi,
+            /(?:factura\s*(?:n[o°\.]|#|numero)?)\s*[:#\s]*([A-Za-z0-9\-]{3,22})/gi,
+            /\b(?:n[o°º]\.?|folio)\s*[:#\s]*([A-Za-z]?\d{4,12})\b/gi,
+            /#(\d{4,10})\b/gi
+        ];
+        invoiceRef = null;
+        for (const rx of invPatterns) {
+            for (const m of text.matchAll(rx)) {
+                const cand = (m[1] || '').trim();
+                if (isValidInvoiceRefToken(cand)) {
+                    invoiceRef = cand;
+                    break;
+                }
+            }
+            if (invoiceRef) break;
         }
     } else if (docType === 'orden_compra') {
         const details = extractInvoiceDetails(text, fileName);
@@ -2202,9 +2425,11 @@ function classifyAndExtractDocument(text, fileName) {
                 purchaseOrderRef = poMatch[1];
             }
         }
+    } else if (docType === 'retencion_ir' || docType === 'retencion_municipal' || docType === 'exencion' || docType === 'exencion_dgi' || docType === 'exencion_alma') {
+        const details = extractInvoiceDetails(text, fileName);
+        date = details.date;
+        dateStr = details.dateStr;
     }
-
-    const providerRuc = extractRUC(text, textNorm);
 
     return {
         docType,
@@ -2218,7 +2443,8 @@ function classifyAndExtractDocument(text, fileName) {
         currency,
         purchaseOrderRef: purchaseOrderRef || null,
         providerRuc: providerRuc || null,
-        hasSinsaRuc: !!providerRuc
+        partialRucDigits: partialRucDigits || null,
+        hasSinsaRuc: hasSinsaRuc || !!providerRuc
     };
 }
 
@@ -2226,15 +2452,24 @@ function extractInvoiceDetails(text, fileName) {
     let amount = null;
     let date = null;
     let dateStr = "";
+    let foundDate = null;
+    let foundDateStr = "";
 
     // 1. EXTRACT DATE
     let targetYear = new Date().getFullYear();
-    if (window.ReconState && window.ReconState.transactions && window.ReconState.transactions.length > 0) {
-        const firstTx = window.ReconState.transactions.find(t => t.date);
+    const statementMonths = new Set();
+    if (typeof ReconState !== 'undefined' && ReconState.transactions && ReconState.transactions.length > 0) {
+        ReconState.transactions.forEach(t => {
+            if (t.date) {
+                statementMonths.add(t.date.getMonth());
+            }
+        });
+        const firstTx = ReconState.transactions.find(t => t.date);
         if (firstTx) {
             targetYear = firstTx.date.getFullYear();
         }
     }
+    const isUsDateDoc = /invoice\s+number|\busd\b|\busa\b|simpsonville|miami|atomchat|gestioo|stripe|history|payment\s+date/i.test(text);
 
     const monthMap = {
         enero: 0, febrero: 1, marzo: 2, abril: 3, mayo: 4, junio: 5,
@@ -2244,13 +2479,21 @@ function extractInvoiceDetails(text, fileName) {
         jan: 0, apr: 3, aug: 7, dec: 11
     };
 
-    let foundDate = null;
-    let foundDateStr = "";
+    const dateCandidates = [];
+    const getLineAt = (idx) => {
+        const start = text.lastIndexOf('\n', idx) + 1;
+        let end = text.indexOf('\n', idx);
+        if (end === -1) end = text.length;
+        return text.slice(start, end);
+    };
+    const isPrinterFooterLine = (line) => /\b(?:aimp|asfc|acf|dei|resoluci[oó]n|imprenta|impresiones)\b|fecha\s*(?:de\s*)?impres|o\s*\.?\s*t\s*\.?\s*no|aut\.?\s*(?:dgi|imp)/i.test(line);
 
     // Pattern 1: Month name or abbreviation (Spanish & English): e.g. 09 SEP 2026, 25 AGO 2026, 11th Sep 2026, 28 de agosto de 2026
     const rxTextDate = /(\d{1,2})(?:st|nd|rd|th)?\s*(?:de\s+)?([a-zA-Z]{3,12})\.?\s*(?:de\s+)?(\d{2,4})/gi;
     let matchText;
     while ((matchText = rxTextDate.exec(text)) !== null) {
+        const line = getLineAt(matchText.index);
+        if (isPrinterFooterLine(line)) continue;
         const d = parseInt(matchText[1], 10);
         const monKey = matchText[2].toLowerCase().substring(0, 3);
         if (monthMap[monKey] !== undefined) {
@@ -2258,50 +2501,82 @@ function extractInvoiceDetails(text, fileName) {
             let y = parseInt(matchText[3], 10);
             if (y < 100) y += 2000;
             if (d >= 1 && d <= 31 && m >= 0 && m <= 11 && Math.abs(y - targetYear) <= 1) {
-                foundDate = new Date(y, m, d);
-                foundDateStr = `${d}/${m+1}/${y}`;
-                break;
+                const labelBonus = /fecha|date/i.test(line) ? 2 : 0;
+                dateCandidates.push({
+                    date: new Date(y, m, d),
+                    str: `${d}/${m + 1}/${y}`,
+                    yearScore: (y === targetYear ? 2 : 0) + labelBonus,
+                    monthScore: statementMonths.has(m) ? 1 : 0
+                });
             }
         }
     }
 
-    // Pattern 2: Numeric date dd/mm/yyyy or dd-mm-yyyy
-    if (!foundDate) {
-        const rxNumeric = /(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/g;
-        let matchNum;
-        while ((matchNum = rxNumeric.exec(text)) !== null) {
-            let d = parseInt(matchNum[1], 10);
-            let m = parseInt(matchNum[2], 10) - 1;
-            let y = parseInt(matchNum[3], 10);
-            if (y < 100) y += 2000;
-            // Swap if month > 12 (mm/dd format)
-            if (m > 11 && d <= 12) {
-                const tmp = d;
-                d = m + 1;
-                m = tmp - 1;
+    // Pattern 2: Numeric date dd/mm/yyyy or mm/dd/yyyy
+    const rxNumeric = /(\d{1,2})\s*[\/\-]\s*(\d{1,2})\s*[\/\-]\s*(\d{2,4})/g;
+    let matchNum;
+    while ((matchNum = rxNumeric.exec(text)) !== null) {
+        if (matchNum.index > 0 && /[A-Za-z0-9\/]/.test(text[matchNum.index - 1])) continue;
+        const afterIdx = matchNum.index + matchNum[0].length;
+        if (afterIdx < text.length && /\d/.test(text[afterIdx])) continue;
+        const line = getLineAt(matchNum.index);
+        if (isPrinterFooterLine(line)) continue;
+
+        let d = parseInt(matchNum[1], 10);
+        let m = parseInt(matchNum[2], 10) - 1;
+        let y = parseInt(matchNum[3], 10);
+        if (y < 100) y += 2000;
+
+        // Swap if month > 12 (explicit mm/dd/yyyy)
+        if (m > 11 && d <= 12) {
+            const tmp = d;
+            d = m + 1;
+            m = tmp - 1;
+        } else if (d >= 1 && d <= 12 && m >= 0 && m <= 11 && statementMonths.size > 0) {
+            // Disambiguate US mm/dd/yyyy vs local dd/mm/yyyy (e.g. 11/01/2026 in November statement)
+            const asDayMonthMatchesStmt = statementMonths.has(m);
+            const swappedMonth = d - 1;
+            const swappedDay = m + 1;
+            const asMonthDayMatchesStmt = statementMonths.has(swappedMonth);
+            if ((isUsDateDoc && asMonthDayMatchesStmt) || (!asDayMonthMatchesStmt && asMonthDayMatchesStmt)) {
+                d = swappedDay;
+                m = swappedMonth;
             }
-            if (d >= 1 && d <= 31 && m >= 0 && m <= 11 && Math.abs(y - targetYear) <= 1) {
-                foundDate = new Date(y, m, d);
-                foundDateStr = `${d}/${m+1}/${y}`;
-                break;
-            }
+        }
+
+        if (d >= 1 && d <= 31 && m >= 0 && m <= 11 && Math.abs(y - targetYear) <= 1) {
+            const labelBonus = /fecha|date/i.test(line) ? 2 : 0;
+            dateCandidates.push({
+                date: new Date(y, m, d),
+                str: `${d}/${m + 1}/${y}`,
+                yearScore: (y === targetYear ? 2 : 0) + labelBonus,
+                monthScore: statementMonths.has(m) ? 1 : 0
+            });
         }
     }
 
     // Pattern 3: Table format Dia Mes Año (e.g. Dia Mes Año \n 09 09 26)
-    if (!foundDate) {
-        const rxTable = /(?:dia|fecha)[\s\S]{0,30}?mes[\s\S]{0,30}?a[nñ]o[\s\S]{0,30}?(\d{1,2})\s+(\d{1,2})\s+(\d{2,4})/i;
-        const matchTable = text.match(rxTable);
-        if (matchTable) {
-            const d = parseInt(matchTable[1], 10);
-            const m = parseInt(matchTable[2], 10) - 1;
-            let y = parseInt(matchTable[3], 10);
-            if (y < 100) y += 2000;
-            if (d >= 1 && d <= 31 && m >= 0 && m <= 11 && Math.abs(y - targetYear) <= 1) {
-                foundDate = new Date(y, m, d);
-                foundDateStr = `${d}/${m+1}/${y}`;
-            }
+    const rxTable = /(?:dia|fecha)[\s\S]{0,30}?mes[\s\S]{0,30}?a[nñ]o[\s\S]{0,30}?(\d{1,2})\s+(\d{1,2})\s+(\d{2,4})/i;
+    const matchTable = text.match(rxTable);
+    if (matchTable) {
+        const d = parseInt(matchTable[1], 10);
+        const m = parseInt(matchTable[2], 10) - 1;
+        let y = parseInt(matchTable[3], 10);
+        if (y < 100) y += 2000;
+        if (d >= 1 && d <= 31 && m >= 0 && m <= 11 && Math.abs(y - targetYear) <= 1) {
+            dateCandidates.push({
+                date: new Date(y, m, d),
+                str: `${d}/${m + 1}/${y}`,
+                yearScore: y === targetYear ? 2 : 0,
+                monthScore: statementMonths.has(m) ? 1 : 0
+            });
         }
+    }
+
+    if (dateCandidates.length > 0) {
+        dateCandidates.sort((a, b) => (b.yearScore + b.monthScore) - (a.yearScore + a.monthScore));
+        foundDate = dateCandidates[0].date;
+        foundDateStr = dateCandidates[0].str;
     }
 
     if (foundDate) {
@@ -2365,8 +2640,8 @@ function extractInvoiceDetails(text, fileName) {
     }
 
     // Fallback: cross-reference transactions from statement if amount wasn't isolated
-    if (!amount && window.ReconState && window.ReconState.transactions && window.ReconState.transactions.length > 0) {
-        for (const tx of window.ReconState.transactions) {
+    if (!amount && typeof ReconState !== 'undefined' && ReconState.transactions && ReconState.transactions.length > 0) {
+        for (const tx of ReconState.transactions) {
             if (tx.type !== 'charge') continue;
             const amtStr = tx.amount.toFixed(2);
             if (text.includes(amtStr)) {
@@ -2457,8 +2732,8 @@ function checkBusinessNameMatch(txDescription, invoice) {
         { keys: ['gestioo', 'creative universe', 'software taller'], match: ['gestioo', 'creative universe', 'software taller'] },
         { keys: ['generator magic', 'gosq.com'], match: ['generator magic', 'gosq.com', 'generac'] },
         { keys: ['atomchat'], match: ['atomchat', 'atom chat', 'atom'] },
-        { keys: ['frio aire', 'frioaire'], match: ['frio aire', 'frioaire'] },
-        { keys: ['punto frio', 'puntofrio'], match: ['punto frio', 'puntofrio'] },
+        { keys: ['frio aire', 'frioaire', 'clima global'], match: ['frio aire', 'frioaire', 'clima global'] },
+        { keys: ['punto frio', 'puntofrio', 'refrigeracion total'], match: ['punto frio', 'puntofrio', 'refrigeracion total'] },
         { keys: ['cortez', 'sanqui', 'cortez sanqui'], match: ['cortez', 'sanqui', 'cortez sanqui', 'cortez-sanqui', 'sanqui cortez'] }
     ];
 
@@ -2502,25 +2777,120 @@ function checkAmountMatch(txAmount, txCurrency, invoice, allowCrossCurrency = fa
     }
 
     // Scenario 1b: Subtotal match (invoice extracted amount is subtotal before 15% IVA)
-    if (Math.abs((invoiceAmount * 1.15) - txAmount) < 0.10) {
+    if (Math.abs((invoiceAmount * 1.15) - txAmount) < 0.15) {
         invoice.extractedSubtotal = invoiceAmount;
         invoice.extractedAmount = Math.round(invoiceAmount * 1.15 * 100) / 100;
         return true;
     }
-    if (invoice.extractedSubtotal && Math.abs((invoice.extractedSubtotal * 1.15) - txAmount) < 0.10) {
+    if (invoice.extractedSubtotal && Math.abs((invoice.extractedSubtotal * 1.15) - txAmount) < 0.15) {
         invoice.extractedAmount = Math.round(invoice.extractedSubtotal * 1.15 * 100) / 100;
         return true;
     }
     
     // Scenario 2: Net of retenciones (NIO only)
     if (txCurrency === 'NIO') {
-        const candidates = [];
-        candidates.push(invoiceAmount - (subtotal * 0.03)); // both IR and Municipal
-        candidates.push(invoiceAmount - (subtotal * 0.02)); // IR only
-        candidates.push(invoiceAmount - (subtotal * 0.01)); // Municipal only
-        
-        // Check if txAmount matches any candidate within 2.0 tolerance
-        return candidates.some(cand => Math.abs(cand - txAmount) < 2.0);
+        const candidates = [
+            invoiceAmount - (subtotal * 0.03),
+            invoiceAmount - (subtotal * 0.02),
+            invoiceAmount - (subtotal * 0.01)
+        ];
+        if (candidates.some(cand => Math.abs(cand - txAmount) < 2.0)) {
+            return true;
+        }
+        // Scenario 2b: Invoice extractedAmount was pre-IVA subtotal AND statement charge is net of retentions
+        const grossFromSub = invoiceAmount * 1.15;
+        const subCandidates = [
+            grossFromSub - (invoiceAmount * 0.03),
+            grossFromSub - (invoiceAmount * 0.02),
+            grossFromSub - (invoiceAmount * 0.01)
+        ];
+        if (subCandidates.some(cand => Math.abs(cand - txAmount) < 2.0)) {
+            invoice.extractedSubtotal = invoiceAmount;
+            invoice.extractedAmount = Math.round(grossFromSub * 100) / 100;
+            return true;
+        }
+    }
+    return false;
+}
+
+function countCharDiff(a, b) {
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) diff++;
+    }
+    return diff;
+}
+
+function areRucsCompatible(rucA, rucB, partialDigitsB = null) {
+    if (!rucA) return false;
+    const cleanA = String(rucA).replace(/[^A-Z0-9]/gi, '').toUpperCase();
+    if (isSinsaRucCandidate(cleanA)) return false;
+    if (rucB) {
+        const cleanB = String(rucB).replace(/[^A-Z0-9]/gi, '').toUpperCase();
+        if (!isSinsaRucCandidate(cleanB)) {
+            if (cleanA === cleanB) return true;
+            if (cleanA.length === cleanB.length && cleanA.length >= 13 && countCharDiff(cleanA, cleanB) <= 1) {
+                return true;
+            }
+        }
+    }
+    if (partialDigitsB && partialDigitsB.length >= 5) {
+        if (cleanA.endsWith(partialDigitsB)) return true;
+        if (partialDigitsB.length >= 6) {
+            const tailA = cleanA.slice(-partialDigitsB.length);
+            if (tailA.length === partialDigitsB.length && countCharDiff(tailA, partialDigitsB) <= 1) {
+                return true;
+            }
+            // Also check shifted 6-char windows after J0310 prefix when trailing digits were illegible
+            if (partialDigitsB.replace(/0/g, '').length >= 3 && cleanA.length >= 11) {
+                const subA = cleanA.slice(5);
+                for (let i = 0; i <= subA.length - partialDigitsB.length; i++) {
+                    const win = subA.slice(i, i + partialDigitsB.length);
+                    if (win.replace(/0/g, '').length >= 3 && countCharDiff(win, partialDigitsB) <= 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+function areInvoiceRefsMatching(invRef, docRef) {
+    if (!invRef || !docRef) return false;
+    const a = String(invRef).trim().toUpperCase();
+    const b = String(docRef).trim().toUpperCase();
+    if (a === b) return true;
+    const da = a.replace(/\D/g, '').replace(/^0+/, '');
+    const db = b.replace(/\D/g, '').replace(/^0+/, '');
+    if (da.length < 4 || db.length < 4) return false;
+    if (da === db || da.endsWith(db) || db.endsWith(da)) return true;
+    // Allow 1-digit OCR slip (e.g. 15250 vs 15260) on equal-length >= 5-digit numbers
+    if (da.length === db.length && da.length >= 5 && countCharDiff(da, db) <= 1) {
+        return true;
+    }
+    return false;
+}
+
+function isVendorDocMatch(tx, inv, doc) {
+    if (checkBusinessNameMatch(tx.description, doc)) return true;
+    if (inv && inv.providerRuc) {
+        if (areRucsCompatible(inv.providerRuc, doc.providerRuc, doc.partialRucDigits)) return true;
+        if (doc.text && doc.text.includes(inv.providerRuc)) return true;
+    }
+    if (doc.text && /casa\s+mcgregor|mcgregor/i.test(doc.text) && /mcgregor/i.test(tx.description)) return true;
+    return false;
+}
+
+function isWithinDatePass1(txDate, invDate, effectiveTolerance) {
+    if (!txDate || !invDate) return true;
+    const diffDays = Math.ceil(Math.abs(txDate - invDate) / (1000 * 60 * 60 * 24));
+    if (diffDays <= effectiveTolerance) return true;
+    // Tolerate 1-year OCR digit misread (e.g. dot-matrix "2026" read as "2025") when month/day match closely
+    if (Math.abs(txDate.getFullYear() - invDate.getFullYear()) === 1 &&
+        Math.abs(txDate.getMonth() - invDate.getMonth()) <= 1 &&
+        Math.abs(txDate.getDate() - invDate.getDate()) <= 6) {
+        return true;
     }
     return false;
 }
@@ -2638,7 +3008,7 @@ function runMatchingAlgorithm() {
                 // When business name AND exact amount match, allow an extended date tolerance (up to 35 days)
                 // to account for international billing cycles or browser print timestamps
                 const effectiveTolerance = Math.max(maxDaysDiff, 35);
-                if (minDiff <= effectiveTolerance || minDiff === Infinity) {
+                if (isWithinDatePass1(tx.date, bestInvoice.extractedDate, effectiveTolerance)) {
                     tx.matched = true;
                     tx.invoices = [bestInvoice];
                     bestInvoice.matched = true;
@@ -2680,7 +3050,7 @@ function runMatchingAlgorithm() {
 
             if (bestInvoice) {
                 const effectiveTolerance = Math.max(maxDaysDiff, 35);
-                if (minDiff <= effectiveTolerance || minDiff === Infinity) {
+                if (isWithinDatePass1(tx.date, bestInvoice.extractedDate, effectiveTolerance)) {
                     tx.matched = true;
                     tx.invoices = [bestInvoice];
                     bestInvoice.matched = true;
@@ -2793,11 +3163,11 @@ function runMatchingAlgorithm() {
     });
 
     // 2. RETENTIONS MATCHING & TAX AUDITING
+    const retCandidates = [];
     ReconState.transactions.forEach(tx => {
         if (!tx.matched || !tx.invoices || tx.invoices.length === 0) return;
 
         const thresholdNIO = 1000;
-        const thresholdUSD = 27.30;
 
         tx.requiresRetentions = false;
         tx.retentionsValid = true;
@@ -2827,108 +3197,140 @@ function runMatchingAlgorithm() {
 
         if (invoicesRequiringRet.length > 0) {
             tx.requiresRetentions = true;
-
-            invoicesRequiringRet.forEach(inv => {
-                const baseAmount = tx.amount / (tx.invoices.length || 1);
-                const estSubtotal = baseAmount / 1.15;
-                const invoiceRef = inv.invoiceRef;
-                const expectedIRRate = 0.02;
-                const expectedMunicipalRate = 0.01;
-
-                // 1. Check IR / DGI requirement (IR Retention 2% or DGI Exemption)
-                if (tx.exemptionDGIDoc) {
-                    tx.exemptionDGIDoc.matched = true;
-                    tx.retentionsIRValid = true;
-                } else if (tx.hasRetencionIR && tx.retentionIRDoc) {
-                    tx.retentionIRDoc.matched = true;
-                    tx.retentionsIRValid = true;
-                } else {
-                    // Try auto-match IR doc or DGI Exemption
-                    const foundIR = ReconState.invoices.find(doc => {
-                        if (doc.docType !== 'retencion_ir' && doc.docType !== 'exencion_dgi' && doc.docType !== 'exencion') return false;
-                        
-                        // For DGI Exemption (Constancia de No Retención IR): applies at vendor/provider level!
-                        if (doc.docType === 'exencion_dgi' || doc.docType === 'exencion') {
-                            const vendorMatch = checkBusinessNameMatch(tx.description, doc) || 
-                                                (inv.providerRuc && doc.text && doc.text.includes(inv.providerRuc)) ||
-                                                (doc.text && /casa\s+mcgregor|mcgregor/i.test(doc.text) && /mcgregor/i.test(tx.description));
-                            return vendorMatch;
-                        }
-
-                        if (doc.matched) return false;
-                        const matchesInvoiceRef = invoiceRef && doc.invoiceRef && (invoiceRef === doc.invoiceRef);
-                        const matchesBase = doc.baseAmount && (Math.abs(doc.baseAmount - estSubtotal) < 15.0);
-                        const matchesWithheld = doc.withheldAmount && (Math.abs(doc.withheldAmount - (expectedIRRate * estSubtotal)) < 5.0);
-                        return matchesInvoiceRef || matchesBase || matchesWithheld;
-                    });
-
-                    if (foundIR) {
-                        foundIR.matched = true;
-                        if (foundIR.docType === 'exencion_dgi' || foundIR.docType === 'exencion') {
-                            tx.exemptionDGIDoc = foundIR;
-                            tx.hasExemptionDGI = true;
-                        } else {
-                            tx.hasRetencionIR = true;
-                            tx.retentionIRDoc = foundIR;
-                        }
-                        tx.retentionsIRValid = true;
-                    } else {
-                        tx.retentionsIRValid = false;
-                    }
-                }
-
-                // 2. Check ALMA / Municipal requirement (Municipal Retention 1% or ALMA Exemption)
-                if (tx.currency === 'NIO') {
-                    if (tx.exemptionALMADoc) {
-                        tx.exemptionALMADoc.matched = true;
-                        tx.retentionsMunicipalValid = true;
-                    } else if (tx.hasRetencionMunicipal && tx.retentionMunicipalDoc) {
-                        tx.retentionMunicipalDoc.matched = true;
-                        tx.retentionsMunicipalValid = true;
-                    } else {
-                        // Try auto-match Municipal doc or ALMA Exemption
-                        const foundMunicipal = ReconState.invoices.find(doc => {
-                            if (doc.docType !== 'retencion_municipal' && doc.docType !== 'exencion_alma' && doc.docType !== 'exencion') return false;
-                            
-                            // For ALMA Exemption (Constancia de No Retención IMI Municipal): applies at vendor/provider level!
-                            if (doc.docType === 'exencion_alma' || doc.docType === 'exencion') {
-                                const vendorMatch = checkBusinessNameMatch(tx.description, doc) || 
-                                                    (inv.providerRuc && doc.text && doc.text.includes(inv.providerRuc)) ||
-                                                    (doc.text && /casa\s+mcgregor|mcgregor/i.test(doc.text) && /mcgregor/i.test(tx.description));
-                                return vendorMatch;
-                            }
-
-                            if (doc.matched) return false;
-                            const matchesInvoiceRef = invoiceRef && doc.invoiceRef && (invoiceRef === doc.invoiceRef);
-                            const matchesBase = doc.baseAmount && (Math.abs(doc.baseAmount - estSubtotal) < 15.0);
-                            const matchesWithheld = doc.withheldAmount && (Math.abs(doc.withheldAmount - (expectedMunicipalRate * estSubtotal)) < 3.0);
-                            return matchesInvoiceRef || matchesBase || matchesWithheld;
-                        });
-
-                        if (foundMunicipal) {
-                            foundMunicipal.matched = true;
-                            if (foundMunicipal.docType === 'exencion_alma' || foundMunicipal.docType === 'exencion') {
-                                tx.exemptionALMADoc = foundMunicipal;
-                                tx.hasExemptionALMA = true;
-                            } else {
-                                tx.hasRetencionMunicipal = true;
-                                tx.retentionMunicipalDoc = foundMunicipal;
-                            }
-                            tx.retentionsMunicipalValid = true;
-                        } else {
-                            tx.retentionsMunicipalValid = false;
-                        }
-                    }
-                } else {
-                    tx.retentionsMunicipalValid = true;
-                }
-            });
-
-            tx.retentionsValid = !!(tx.retentionsIRValid && tx.retentionsMunicipalValid);
+            retCandidates.push({ tx, invoicesRequiringRet });
         } else {
             tx.requiresRetentions = false;
             tx.retentionsValid = true;
         }
+    });
+
+    const findBestTaxDoc = (tx, inv, estSubtotal, retentionType, exemptionType, expectedRate, allowUndatedFallback) => {
+        // Exemptions apply at vendor/provider level; prefer unmatched & closest-dated copy first
+        const exMatches = ReconState.invoices.filter(doc =>
+            (doc.docType === exemptionType || doc.docType === 'exencion') &&
+            isVendorDocMatch(tx, inv, doc)
+        );
+        if (exMatches.length > 0) {
+            exMatches.sort((a, b) => {
+                if (Boolean(a.matched) !== Boolean(b.matched)) return a.matched ? 1 : -1;
+                const dA = (tx.date && a.extractedDate) ? Math.abs(tx.date - a.extractedDate) : Infinity;
+                const dB = (tx.date && b.extractedDate) ? Math.abs(tx.date - b.extractedDate) : Infinity;
+                return dA - dB;
+            });
+            return exMatches[0];
+        }
+
+        const scored = [];
+        ReconState.invoices.forEach(doc => {
+            if (doc.docType !== retentionType || doc.matched) return;
+            const matchesRef = areInvoiceRefsMatching(inv.invoiceRef, doc.invoiceRef);
+            const matchesBase = doc.baseAmount && (Math.abs(doc.baseAmount - estSubtotal) < 15.0);
+            const matchesWithheld = doc.withheldAmount && (Math.abs(doc.withheldAmount - (expectedRate * estSubtotal)) < 5.0);
+            const vendorMatch = isVendorDocMatch(tx, inv, doc);
+            const rawDiffDays = (tx.date && doc.extractedDate)
+                ? Math.ceil(Math.abs(tx.date - doc.extractedDate) / (1000 * 60 * 60 * 24))
+                : null;
+            const withinDate5 = !doc.extractedDate ||
+                isWithinDatePass1(tx.date, doc.extractedDate, 5) ||
+                isWithinDatePass1(inv.extractedDate, doc.extractedDate, 5);
+
+            if (!withinDate5 && !matchesRef) return;
+
+            const matchesVendorDate = vendorMatch && !!doc.extractedDate && (
+                isWithinDatePass1(tx.date, doc.extractedDate, 3) ||
+                isWithinDatePass1(inv.extractedDate, doc.extractedDate, 3)
+            );
+            const matchesUndatedVendor = allowUndatedFallback && vendorMatch && !doc.extractedDate;
+
+            if (matchesRef || matchesBase || matchesWithheld || matchesVendorDate || matchesUndatedVendor) {
+                let score = 0;
+                if (matchesRef) score += 100;
+                if (rawDiffDays !== null && rawDiffDays <= 2) score += 40;
+                else if (matchesVendorDate) score += 30;
+                if (matchesBase) score += 35;
+                if (matchesWithheld) score += 30;
+                if (vendorMatch) score += 20;
+                scored.push({ doc, score });
+            }
+        });
+        if (scored.length === 0) return null;
+        scored.sort((a, b) => b.score - a.score);
+        return scored[0].doc;
+    };
+
+    const assignRetentionSlot = (tx, inv, estSubtotal, isIR, allowUndatedFallback) => {
+        if (isIR) {
+            if (tx.exemptionDGIDoc) {
+                tx.exemptionDGIDoc.matched = true;
+                tx.retentionsIRValid = true;
+                return;
+            }
+            if (tx.hasRetencionIR && tx.retentionIRDoc) {
+                tx.retentionIRDoc.matched = true;
+                tx.retentionsIRValid = true;
+                return;
+            }
+            const found = findBestTaxDoc(tx, inv, estSubtotal, 'retencion_ir', 'exencion_dgi', 0.02, allowUndatedFallback);
+            if (found) {
+                found.matched = true;
+                if (found.docType === 'exencion_dgi' || found.docType === 'exencion') {
+                    tx.exemptionDGIDoc = found;
+                    tx.hasExemptionDGI = true;
+                } else {
+                    tx.hasRetencionIR = true;
+                    tx.retentionIRDoc = found;
+                }
+                tx.retentionsIRValid = true;
+            } else {
+                tx.retentionsIRValid = false;
+            }
+        } else {
+            if (tx.currency !== 'NIO') {
+                tx.retentionsMunicipalValid = true;
+                return;
+            }
+            if (tx.exemptionALMADoc) {
+                tx.exemptionALMADoc.matched = true;
+                tx.retentionsMunicipalValid = true;
+                return;
+            }
+            if (tx.hasRetencionMunicipal && tx.retentionMunicipalDoc) {
+                tx.retentionMunicipalDoc.matched = true;
+                tx.retentionsMunicipalValid = true;
+                return;
+            }
+            const found = findBestTaxDoc(tx, inv, estSubtotal, 'retencion_municipal', 'exencion_alma', 0.01, allowUndatedFallback);
+            if (found) {
+                found.matched = true;
+                if (found.docType === 'exencion_alma' || found.docType === 'exencion') {
+                    tx.exemptionALMADoc = found;
+                    tx.hasExemptionALMA = true;
+                } else {
+                    tx.hasRetencionMunicipal = true;
+                    tx.retentionMunicipalDoc = found;
+                }
+                tx.retentionsMunicipalValid = true;
+            } else {
+                tx.retentionsMunicipalValid = false;
+            }
+        }
+    };
+
+    // Pass A: strict date/ref/amount matching across all transactions; Pass B: undated vendor fallback for leftovers
+    [false, true].forEach(allowUndatedFallback => {
+        retCandidates.forEach(({ tx, invoicesRequiringRet }) => {
+            invoicesRequiringRet.forEach(inv => {
+                const baseAmount = tx.amount / (tx.invoices.length || 1);
+                const estSubtotal = baseAmount / 1.15;
+                if (!allowUndatedFallback || !tx.retentionsIRValid) {
+                    assignRetentionSlot(tx, inv, estSubtotal, true, allowUndatedFallback);
+                }
+                if (!allowUndatedFallback || !tx.retentionsMunicipalValid) {
+                    assignRetentionSlot(tx, inv, estSubtotal, false, allowUndatedFallback);
+                }
+            });
+            tx.retentionsValid = !!(tx.retentionsIRValid && tx.retentionsMunicipalValid);
+        });
     });
 
     // Fallback date: Any matched invoice with missing date inherits the transaction date
@@ -2985,19 +3387,27 @@ function getRetentionsBadgeHTML(tx) {
             html += `<span class="badge" style="background-color: rgba(148, 163, 184, 0.1); color: var(--text-muted);"><i data-lucide="minus"></i>No Requiere Ret.</span>`;
         }
     } else {
-        if (tx.isExempt) {
+        const hasIRCoverage = (tx.hasRetencionIR && tx.retentionsIRValid) || tx.hasExemptionDGI || !!tx.exemptionDGIDoc;
+        const hasALMACoverage = tx.currency === 'USD' || (tx.hasRetencionMunicipal && tx.retentionsMunicipalValid) || tx.hasExemptionALMA || !!tx.exemptionALMADoc;
+        if (tx.isExempt || ((tx.hasExemptionDGI || tx.exemptionDGIDoc) && (tx.currency === 'USD' || tx.hasExemptionALMA || tx.exemptionALMADoc))) {
             html += `<span class="badge badge-success"><i data-lucide="shield-check"></i>Exento (OK)</span>`;
         } else {
-            if (tx.hasRetencionIR && tx.retentionsIRValid) {
+            if (tx.hasExemptionDGI || tx.exemptionDGIDoc) {
+                html += `<span class="badge badge-success"><i data-lucide="shield-check"></i>Exento DGI OK</span>`;
+            } else if (hasIRCoverage) {
                 html += `<span class="badge badge-success"><i data-lucide="check"></i>IR 2% OK</span>`;
             } else {
                 html += `<span class="badge badge-danger"><i data-lucide="alert-triangle"></i>Falta IR 2%</span>`;
             }
             
-            if (tx.hasRetencionMunicipal && tx.retentionsMunicipalValid) {
-                html += `<span class="badge badge-success"><i data-lucide="check"></i>ALMA 1% OK</span>`;
-            } else {
-                html += `<span class="badge badge-danger"><i data-lucide="alert-triangle"></i>Falta ALMA 1%</span>`;
+            if (tx.currency !== 'USD') {
+                if (tx.hasExemptionALMA || tx.exemptionALMADoc) {
+                    html += `<span class="badge badge-success"><i data-lucide="shield-check"></i>Exento ALMA OK</span>`;
+                } else if (hasALMACoverage) {
+                    html += `<span class="badge badge-success"><i data-lucide="check"></i>ALMA 1% OK</span>`;
+                } else {
+                    html += `<span class="badge badge-danger"><i data-lucide="alert-triangle"></i>Falta ALMA 1%</span>`;
+                }
             }
         }
     }
@@ -3426,7 +3836,7 @@ function renderReconciliationUI() {
             retventionsList.forEach((doc, idx) => {
                 const tr = document.createElement('tr');
                 
-                let docTypeStr = "Exención";
+                let docTypeStr = "Exoneración DGI y ALMA";
                 if (doc.docType === 'retencion_ir') docTypeStr = "Retención IR 2%";
                 else if (doc.docType === 'retencion_municipal') docTypeStr = "Retención Municipal 1%";
                 else if (doc.docType === 'exencion_dgi') docTypeStr = "Exoneración DGI";
@@ -4702,7 +5112,7 @@ async function processSingleInvoiceUpload() {
             updateSingleProgress(60, 'Extrayendo texto del PDF...');
             text = await extractPdfText(arrayBuffer);
             
-            updateSingleProgress(80, 'Renderizando primera página del PDF...');
+            updateSingleProgress(75, 'Renderizando primera página del PDF...');
             try {
                 imageSrc = await convertPdfToImage(arrayBuffer);
                 base64 = imageSrc;
@@ -4710,6 +5120,21 @@ async function processSingleInvoiceUpload() {
                 console.error("Error rendering uploaded PDF:", renderErr);
                 base64 = await blobToBase64(singleInvoiceFileObj);
                 imageSrc = base64;
+            }
+
+            // Fallback OCR if PDF is scanned/image-only
+            if (text.trim().length < 20 && imageSrc) {
+                updateSingleProgress(82, 'PDF escaneado detectado. Ejecutando OCR Inteligente...');
+                const worker = await Tesseract.createWorker('spa+eng');
+                const ocrResult = await runSmartOCR(worker, imageSrc, singleInvoiceFileObj.name);
+                text = ocrResult.text;
+                confidence = ocrResult.confidence || 0;
+                if (ocrResult.rotatedSrc) {
+                    imageSrc = ocrResult.rotatedSrc;
+                    base64 = ocrResult.rotatedSrc;
+                }
+                isLowQuality = (confidence < 45) || (text.trim().length < 35);
+                await worker.terminate();
             }
         } else {
             const blob = singleInvoiceFileObj;
@@ -4721,11 +5146,15 @@ async function processSingleInvoiceUpload() {
             updateSingleProgress(25, 'Cargando motor de OCR...');
             const worker = await Tesseract.createWorker('spa+eng');
             
-            updateSingleProgress(45, 'Optimizando resolución, binarización y nitidez...');
+            updateSingleProgress(45, 'Optimizando orientación, contraste y nitidez...');
             updateSingleProgress(65, 'Escaneando texto con OCR Inteligente...');
             const ocrResult = await runSmartOCR(worker, imageSrc, singleInvoiceFileObj.name);
             text = ocrResult.text;
             confidence = ocrResult.confidence || 0;
+            if (ocrResult.rotatedSrc) {
+                imageSrc = ocrResult.rotatedSrc;
+                base64 = ocrResult.rotatedSrc;
+            }
             isLowQuality = (confidence < 45) || (text.trim().length < 35);
             
             await worker.terminate();
@@ -4805,6 +5234,7 @@ async function processSingleInvoiceUpload() {
             currency: targetTx.currency || docDetails.currency || 'NIO',
             purchaseOrderRef: docDetails.purchaseOrderRef || null,
             providerRuc: docDetails.providerRuc || null,
+            partialRucDigits: docDetails.partialRucDigits || null,
             hasSinsaRuc: docDetails.hasSinsaRuc || false
         };
 
@@ -4942,8 +5372,12 @@ function openViewInvoiceModal(invoice, tx = null) {
             modalTitle.textContent = 'Visualizar Retención IR';
         } else if (invoice.docType === 'retencion_municipal') {
             modalTitle.textContent = 'Visualizar Retención Municipal';
+        } else if (invoice.docType === 'exencion_dgi') {
+            modalTitle.textContent = 'Visualizar Exoneración DGI';
+        } else if (invoice.docType === 'exencion_alma') {
+            modalTitle.textContent = 'Visualizar Exoneración ALMA';
         } else if (invoice.docType === 'exencion') {
-            modalTitle.textContent = 'Visualizar Exención de Impuestos';
+            modalTitle.textContent = 'Visualizar Exoneración de Impuestos (DGI y ALMA)';
         } else if (invoice.docType === 'reimbursement_receipt') {
             modalTitle.textContent = 'Visualizar Comprobante de Reembolso';
         } else if (invoice.docType === 'orden_compra') {
@@ -5018,8 +5452,9 @@ function openViewInvoiceModal(invoice, tx = null) {
     } else {
         if (rowBase) rowBase.classList.add('hidden');
         if (rowWithheld) rowWithheld.classList.add('hidden');
-        if (invoice.docType === 'exencion') {
-            reconElements.viewInvoiceAmount.textContent = 'Exención de Impuestos';
+        if (invoice.docType === 'exencion' || invoice.docType === 'exencion_dgi' || invoice.docType === 'exencion_alma') {
+            const label = invoice.docType === 'exencion_dgi' ? 'Exoneración DGI' : (invoice.docType === 'exencion_alma' ? 'Exoneración ALMA' : 'Exoneración DGI y ALMA');
+            reconElements.viewInvoiceAmount.textContent = label;
         } else if (invoice.docType === 'orden_compra') {
             const poNo = invoice.purchaseOrderRef ? `(N°. ${invoice.purchaseOrderRef})` : '';
             reconElements.viewInvoiceAmount.textContent = `Orden de Compra ${poNo} - ${invoice.extractedAmount ? window.formatCurrency(invoice.extractedAmount, invCurrency) : 'Monto no detectado'}`;
